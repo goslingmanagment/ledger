@@ -233,11 +233,11 @@ func linkedRefunds(ctx context.Context, q ledger.Querier, page string, ex Except
 
 // cancelNote and refundNote are the card's notes about a linked refund.
 func (r *Refund) cancelNote() string {
-	return fmt.Sprintf("%s: %s %s $%.2f отменена в холде (узнали %s)", r.Page, r.Type, r.Paid.In(ts.MSK).Format("02.01"),
+	return fmt.Sprintf("%s: платёж %s $%.2f отменён в холде (узнали %s)", r.Page, r.Paid.In(ts.MSK).Format("02.01"),
 		float64(-r.NetMills)/1000, r.Learned.In(ts.MSK).Format("02.01"))
 }
 
 func (r *Refund) refundNote() string {
-	return fmt.Sprintf("%s: возврат $%.2f за %s от %s, вычтен %s", r.Page, float64(-r.NetMills)/1000, r.Type,
+	return fmt.Sprintf("%s: возврат $%.2f за платёж от %s, вычтен %s", r.Page, float64(-r.NetMills)/1000,
 		r.Paid.In(ts.MSK).Format("02.01"), r.At.In(ts.MSK).Format("02.01"))
 }

@@ -78,10 +78,10 @@ func TestLinkedRefunds(t *testing.T) {
 		t.Errorf("the twin is an ordinary payment: %+v", r)
 	}
 	wantNotes := []string{
-		"alfa-1: subscription 01.11 $3.99 отменена в холде (узнали 05.11)",
-		"alfa-1: возврат $1.00 за tip от 02.10, вычтен 15.10",
-		"alfa-1: возврат $2.00 за tip от 05.09, вычтен 05.11",
-		"alfa-1: возврат $10.00 за tip от 20.10, вычтен 05.11",
+		"alfa-1: платёж 01.11 $3.99 отменён в холде (узнали 05.11)",
+		"alfa-1: возврат $1.00 за платёж от 02.10, вычтен 15.10",
+		"alfa-1: возврат $2.00 за платёж от 05.09, вычтен 05.11",
+		"alfa-1: возврат $10.00 за платёж от 20.10, вычтен 05.11",
 	}
 	if strings.Join(c.Notes, "\n") != strings.Join(wantNotes, "\n") {
 		t.Fatalf("notes %q", c.Notes)
