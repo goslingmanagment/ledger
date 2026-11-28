@@ -341,6 +341,31 @@ func planLines(ctx context.Context, q ledger.Querier, cfg Config, mo string, sta
 	return out, nil
 }
 
+// refundLine counts the linked fan refunds ledger learned in the week before end, "" when there were none.
+func refundLine(rs []hub.Refund, end time.Time) string {
+	from := end.AddDate(0, 0, -7)
+	n, cancels := 0, 0
+	var sum int64
+	for _, r := range rs {
+		if r.Learned.Before(from) || !r.Learned.Before(end) {
+			continue
+		}
+		n++
+		sum -= r.NetMills
+		if r.Cancel {
+			cancels++
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	line := fmt.Sprintf("Возвраты фанов за неделю: %d на $%s", n, thousands(strconv.FormatFloat(float64(sum)/1000, 'f', 2, 64)))
+	if cancels > 0 {
+		line += fmt.Sprintf(" (снято до холда %d)", cancels)
+	}
+	return line
+}
+
 // Brief is the owner's Monday message on the coverage cv (cut: the end of yesterday).
 func Brief(ctx context.Context, q ledger.Querier, cv *Cover, tabs []Tab, ceoRate *float64) ([]string, []DriftRow, error) {
 	cfg := cv.Cfg
@@ -487,6 +512,9 @@ func Brief(ctx context.Context, q ledger.Querier, cv *Cover, tabs []Tab, ceoRate
 		if caps != "" {
 			out = append(out, caps)
 		}
+	}
+	if line := refundLine(cv.Refunds, today); line != "" {
+		out = append(out, "", line)
 	}
 	pl, err := planLines(ctx, q, cfg, cur, m0, today)
 	if err != nil {
