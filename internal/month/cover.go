@@ -82,6 +82,8 @@ type Cover struct {
 	// Newest is the newest payout request Hub shows on each page, in any status (nil: none in the window read):
 	// how far Hub's request data of the page reaches.
 	Newest map[string]*Request
+	// Refunds are the fan refunds the platform linked to their payments that the rows account for.
+	Refunds []hub.Refund
 }
 
 func sum(xs []float64) float64 { return money.PySum(xs) }
@@ -184,7 +186,9 @@ func requests(ps []hub.Payout) []*Request {
 
 // fifo: a request at time T covers the parts of payments available before T, in order of availability,
 // up to its amount; a partial withdrawal leaves the rest for the next request. What was available
-// before openT left with the anchor. A refund (negative) lowers what is available but is not covered.
+// before openT left with the anchor. A refund (negative) lowers what is available: the next request covers
+// the refunds available and not covered yet first, then payments for its amount plus those refunds, so the
+// estimate of what it carries stays its amount and no refund stays on the page.
 func fifo(rows []*Payment, reqs []*Request, openT *time.Time) {
 	order := append([]*Payment(nil), rows...)
 	sort.SliceStable(order, func(i, j int) bool {
@@ -210,6 +214,15 @@ func fifo(rows []*Payment, reqs []*Request, openT *time.Time) {
 			}
 		}
 		q.Avail = avail
+		for _, r := range order {
+			if !r.Avail.Before(q.T) {
+				break
+			}
+			if last := &r.Parts[len(r.Parts)-1]; last.Req == nil && !last.Anchor && last.Amt < 0 {
+				last.Req = q
+				left -= last.Amt
+			}
+		}
 		for _, r := range order {
 			li := len(r.Parts) - 1
 			last := &r.Parts[li]
@@ -372,6 +385,7 @@ func BuildCover(c Config, src Source, rows []journal.Row, asOf time.Time) (*Cove
 					return nil, err
 				}
 				cv.Notes = append(cv.Notes, ck.Notes...)
+				cv.Refunds = append(cv.Refunds, ck.Refunds...)
 				rs := payments(ck)
 				if opens[p] == nil && len(rs) > 0 && !rs[0].T.Equal(start[p]) {
 					return nil, failf("%s: начало страницы %s UTC из hub_exceptions не равно первой строке хаба — оборот до первой строки потерялся бы",
@@ -419,6 +433,7 @@ func BuildCover(c Config, src Source, rows []journal.Row, asOf time.Time) (*Cove
 					return nil, err
 				}
 				cv.Notes = append(cv.Notes, ck.Notes...)
+				cv.Refunds = append(cv.Refunds, ck.Refunds...)
 				rs := payments(ck)
 				cv.Rows[p] = rs
 				cv.PageOrder = append(cv.PageOrder, p)

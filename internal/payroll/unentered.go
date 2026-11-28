@@ -428,7 +428,9 @@ func computeUnentered(ctx context.Context, q ledger.Querier, now time.Time) ([]u
 					continue
 				}
 				row.page = l
-				checked, err := hub.Rows(ctx, q, l, from, to)
+				// As known now: a fan payment cancelled in its hold never happened. A later refund is the page's
+				// money at the moment it is deducted, not a sale of whoever is on the slot then.
+				checked, err := hub.RowsAsOf(ctx, q, l, from, to, now)
 				if err != nil {
 					if !hub.IsRefusal(err) {
 						return nil, err
@@ -439,7 +441,9 @@ func computeUnentered(ctx context.Context, q ledger.Querier, now time.Time) ([]u
 				}
 				var net int64
 				for _, r := range checked.Rows {
-					net += r.NetMills
+					if !r.Refund {
+						net += r.NetMills
+					}
 				}
 				if net == 0 {
 					continue

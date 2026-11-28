@@ -3,7 +3,6 @@ package hub
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -50,23 +49,34 @@ type Row struct {
 	Prize    bool      `json:"prize,omitempty"`
 	Avail    time.Time `json:"avail"`
 	EventID  int64     `json:"eventId"`
+	Refund   bool      `json:"refund,omitempty"` // a linked fan refund after the hold: a negative payment at At
 }
 
 // Net is the row's net in micro-dollars.
 func (r Row) Net() money.Micros { return money.Micros(r.NetMills * 1000) }
 
-// Checked is what Rows returns: the rows and the notes about excluded ones.
+// Checked is what Rows returns: the rows, the notes about excluded ones and the linked refunds behind them.
 type Checked struct {
-	Rows  []Row    `json:"rows"`
-	Notes []string `json:"notes,omitempty"`
+	Rows    []Row    `json:"rows"`
+	Notes   []string `json:"notes,omitempty"`
+	Refunds []Refund `json:"refunds,omitempty"`
 }
 
 // Rows returns the checked payments of a page over [from, to) like month.py Hub.rows: a row named in
 // hub_exceptions must match it to the second (UTC), net ±0.005 and type; «приз» and «возврат» are
 // available at once, «исключить» is dropped with a note; hold types are available after hold_days.
-// Any other type without a decision, a non-USD row or a negative without «возврат» refuses the page.
+// A refund the platform linked to its payment (linkedRefunds) needs no decision: a cancel in the hold drops
+// both rows with a note, a later one is a negative payment at its accounting instant, available at once.
+// Any other type without a decision, a non-USD row or another negative without «возврат» refuses the page.
 // A page with a start in hub_exceptions has no rows before it, so the window starts there at most.
+// Rows knows the page as it stood at to (RowsAsOf).
 func Rows(ctx context.Context, q ledger.Querier, page string, from, to time.Time) (Checked, error) {
+	return RowsAsOf(ctx, q, page, from, to, to)
+}
+
+// RowsAsOf is Rows over [from, to) as ledger knew the page at cut (not before to): a linked refund that ledger
+// learned at cut or later is not there yet, and its payment stands as it stood.
+func RowsAsOf(ctx context.Context, q ledger.Querier, page string, from, to, cut time.Time) (Checked, error) {
 	var out Checked
 	set, err := LoadSettings(ctx, q)
 	if err != nil {
@@ -94,31 +104,21 @@ func Rows(ctx context.Context, q ledger.Querier, page string, from, to time.Time
 	if _, err := proven(ctx, q, page, "transactions", a, to); err != nil {
 		return out, err
 	}
-	rows, err := q.QueryContext(ctx, `SELECT key, occurred_at, net_mills, currency, type, ref, event_id, fields
+	rows, err := q.QueryContext(ctx, `SELECT key, net_mills, currency, type, ref, event_id, fields
 		FROM hub_transactions WHERE page_label = ? AND occurred_at >= ? AND occurred_at < ? ORDER BY occurred_at, key`,
 		page, ts.FormatMilli(a), ts.FormatMilli(to))
 	if err != nil {
 		return out, err
 	}
-	defer rows.Close()
-	type raw struct {
-		key, at, fields string // at: the column, for the window; the instant comes from fields
-		net             sql.NullInt64
-		cur, typ, ref   sql.NullString
-		event           int64
-	}
-	var list []raw
-	for rows.Next() {
-		var r raw
-		if err := rows.Scan(&r.key, &r.at, &r.net, &r.cur, &r.typ, &r.ref, &r.event, &r.fields); err != nil {
-			return out, err
-		}
-		list = append(list, r)
-	}
-	if err := rows.Err(); err != nil {
+	list, err := scanMirror(page, rows) // the instant comes from fields: the hub's own, not the column's milliseconds
+	if err != nil {
 		return out, err
 	}
-	rows.Close()
+	lk, err := linkedRefunds(ctx, q, page, ex, holdTypes, hold)
+	if err != nil {
+		return out, err
+	}
+	known := func(r *Refund) bool { return r.Learned.Before(cut) }
 	py := func(s sql.NullString) string { // how month.py prints a field that may be None
 		if !s.Valid {
 			return "None"
@@ -129,15 +129,15 @@ func Rows(ctx context.Context, q ledger.Querier, page string, from, to time.Time
 		if !r.net.Valid {
 			return Checked{}, refusef("хаб %s: строка %s без поля netMills — ответ не по контракту", page, r.key)
 		}
-		var f struct {
-			OccurredAt string `json:"occurredAt"`
+		if lk.byRefund[r.key] != nil {
+			continue // placed by its accounting instant below
 		}
-		_ = json.Unmarshal([]byte(r.fields), &f)
-		t, err := parseHubTime(f.OccurredAt) // the hub's own instant, not the column's milliseconds
-		if err != nil {
-			return Checked{}, fmt.Errorf("hub_transactions %s/%s: occurredAt %q", page, r.key, f.OccurredAt)
+		if l := lk.byPayment[r.key]; l != nil && l.Cancel && known(l) {
+			out.Notes = append(out.Notes, l.cancelNote())
+			out.Refunds = append(out.Refunds, *l)
+			continue
 		}
-		t = t.UTC()
+		t := r.at
 		net := float64(r.net.Int64) / 1000
 		e, has := ex.Rows[RowRef{page, r.ref.String}]
 		if !r.ref.Valid {
@@ -159,7 +159,7 @@ func Rows(ctx context.Context, q ledger.Querier, page string, from, to time.Time
 		if (!has && !(r.typ.Valid && holdTypes[r.typ.String])) || !(r.cur.Valid && r.cur.String == "USD") ||
 			(net < 0 && !(has && e.Decision == "возврат")) {
 			return Checked{}, refusef("хаб %s: строка %s %s %s %.2f (ref %s) — холд или решение не известны, разобрать в "+
-				"hub-exceptions.md до расчёта", page, py(r.typ), f.OccurredAt, py(r.cur), net, py(r.ref))
+				"hub-exceptions.md до расчёта", page, py(r.typ), r.when, py(r.cur), net, py(r.ref))
 		}
 		row := Row{Page: page, Key: r.key, At: t, NetMills: r.net.Int64, Type: r.typ.String, Ref: r.ref.String,
 			Avail: t.Add(hold), EventID: r.event}
@@ -167,6 +167,16 @@ func Rows(ctx context.Context, q ledger.Querier, page string, from, to time.Time
 			row.Decision, row.Prize, row.Avail = e.Decision, e.Decision == "приз", t
 		}
 		out.Rows = append(out.Rows, row)
+	}
+	for _, l := range lk.sorted {
+		if l.Cancel || !known(l) || l.At.Before(a) || !l.At.Before(to) {
+			continue
+		}
+		m := lk.refRows[l.Key]
+		out.Rows = append(out.Rows, Row{Page: page, Key: l.Key, At: l.At, NetMills: l.NetMills, Type: m.typ.String,
+			Ref: m.ref.String, Avail: l.At, EventID: m.event, Refund: true})
+		out.Notes = append(out.Notes, l.refundNote())
+		out.Refunds = append(out.Refunds, *l)
 	}
 	sort.SliceStable(out.Rows, func(i, j int) bool {
 		if !out.Rows[i].At.Equal(out.Rows[j].At) {
@@ -492,8 +502,9 @@ func DefaultAsOf(ctx context.Context, q ledger.Querier) (time.Time, error) {
 }
 
 // MonthNet is month.py card() agg[p]["net"]: per routed page the sum of its checked rows' net with
-// occurredAt in the MSK month and before asOf. Granted pages without a route are listed apart with
-// the plain sum of the hub's rows (month.py takes it from the summary) and stay out of the total.
+// occurredAt in the MSK month and before asOf, as ledger knew the page at asOf (RowsAsOf). Granted pages
+// without a route are listed apart with the plain sum of the hub's rows (month.py takes it from the summary)
+// and stay out of the total.
 func MonthNet(ctx context.Context, q ledger.Querier, month string, asOf time.Time) (NetReport, error) {
 	m0, m1, err := ts.MonthStart(month)
 	if err != nil {
@@ -520,7 +531,7 @@ func MonthNet(ctx context.Context, q ledger.Querier, month string, asOf time.Tim
 	for _, p := range labels {
 		r := routes[p]
 		pn := PageNet{Page: p, Model: r.Model, Channel: r.Channel, Status: "ok"}
-		c, err := Rows(ctx, q, p, m0, end)
+		c, err := RowsAsOf(ctx, q, p, m0, end, asOf)
 		if err != nil {
 			if !IsRefusal(err) {
 				return rep, err
@@ -621,40 +632,24 @@ func PlainSum(ctx context.Context, q ledger.Querier, page string, from, to time.
 	return n, sum, err
 }
 
-// NetExcluded is the net of a page over [from, to) in dollars, without rows decided «исключить»
-// (the day figures of the plan line). It refuses like Rows when the window is not proven.
+// NetExcluded is the net of a page over [from, to) in dollars as the card counts it (the day figures of the plan
+// line): the checked rows of Rows, so rows decided «исключить» and a fan payment cancelled in its hold are out and a
+// linked refund is in at its accounting instant. It refuses like Rows.
 func NetExcluded(ctx context.Context, q ledger.Querier, page string, from, to time.Time) (float64, error) {
 	ex, err := LoadExceptions(ctx, q)
 	if err != nil {
 		return 0, err
 	}
-	a := from
-	if st, ok := ex.Starts[page]; ok && st.After(a) {
-		a = st
+	if st, ok := ex.Starts[page]; ok && !st.Before(to) {
+		return 0, nil // the page starts after the window
 	}
-	if !a.Before(to) {
-		return 0, nil
-	}
-	if _, err := proven(ctx, q, page, "transactions", a, to); err != nil {
-		return 0, err
-	}
-	rows, err := q.QueryContext(ctx, `SELECT ref, net_mills FROM hub_transactions WHERE page_label = ? AND occurred_at >= ? AND occurred_at < ?`,
-		page, ts.FormatMilli(a), ts.FormatMilli(to))
+	c, err := Rows(ctx, q, page, from, to)
 	if err != nil {
 		return 0, err
 	}
-	defer rows.Close()
 	var sum int64
-	for rows.Next() {
-		var ref sql.NullString
-		var net sql.NullInt64
-		if err := rows.Scan(&ref, &net); err != nil {
-			return 0, err
-		}
-		if e, ok := ex.Rows[RowRef{page, ref.String}]; ok && ref.Valid && e.Decision == "исключить" {
-			continue
-		}
-		sum += net.Int64
+	for _, r := range c.Rows {
+		sum += r.NetMills
 	}
-	return float64(sum) / 1000, rows.Err()
+	return float64(sum) / 1000, nil
 }
