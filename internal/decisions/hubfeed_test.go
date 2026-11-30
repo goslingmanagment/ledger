@@ -240,6 +240,77 @@ func TestHubsDecisionsAreMirroredAndAHeldChangeIsNamedUntilItComes(t *testing.T)
 	}
 }
 
+// Hub's deliveries and open disputes are kept as the feed sends them: the shift a share was delivered into, the shares
+// still waiting (an older Hub without the list leaves NULL, an empty list stays empty) and who is in an open dispute
+// about the sale. Reading the same places again writes nothing; a change of only these fields is a change of the mirror.
+func TestHubsDeliveriesAndDisputesAreMirrored(t *testing.T) {
+	s, _, _ := book(t)
+	feed, c := newDecisionFeed(t, "page-a")
+	anna := []any{map[string]any{"person": "anna", "userId": 6, "percent": 100}}
+	// 1: an older Hub, no lists at all. 2: a newer Hub, nothing waits, no dispute. 3: the lists null.
+	// 4: two shares wait, one delivered into a shift, one by hand; two people dispute.
+	feed.put(1, "made", map[string]any{"transactionId": 7001, "shares": anna})
+	feed.put(2, "made", map[string]any{"transactionId": 7002, "shares": anna, "pendingDeliveries": []any{}, "appealedPersons": []any{}})
+	feed.put(3, "made", map[string]any{"transactionId": 7003, "shares": anna, "pendingDeliveries": nil, "appealedPersons": nil})
+	feed.put(4, "made", map[string]any{"transactionId": 7004, "kind": "split",
+		"shares": []any{map[string]any{"person": "anna", "userId": 6, "percent": 40}, map[string]any{"person": "boris", "userId": 7, "percent": 30},
+			map[string]any{"person": nil, "userId": 9, "percent": 30}},
+		"pendingDeliveries": []any{
+			map[string]any{"person": "anna", "userId": 6, "since": "2026-11-12T08:00:00.000Z", "reportDate": "2026-11-13", "landsWith": "next_shift"},
+			map[string]any{"person": nil, "userId": 9, "since": "2026-11-12T08:00:00.000Z", "reportDate": nil, "landsWith": "owner"}},
+		"appealedPersons": []any{"anna", "boris"},
+		"appliedDeliveries": []any{map[string]any{"person": "boris", "reportDate": "2026-11-12", "shiftId": 501},
+			map[string]any{"person": "anna", "reportDate": "2026-11-11"}}})
+	if st := syncHub(t, s, c, now); st.Read != 4 || st.Changed != 4 {
+		t.Fatalf("first pass %+v", st)
+	}
+	mirror := func() string {
+		return table(t, s, `SELECT id, COALESCE(pending_deliveries, '∅'), appealed_persons, applied_deliveries FROM hub_sale_decisions ORDER BY id`)
+	}
+	waiting := `[{"person":"anna","userId":6,"since":"2026-11-12T08:00:00.000Z","reportDate":"2026-11-13","landsWith":"next_shift"},` +
+		`{"person":null,"userId":9,"since":"2026-11-12T08:00:00.000Z","reportDate":null,"landsWith":"owner"}]`
+	if got, want := mirror(), strings.Join([]string{
+		`1 ∅ [] []`,
+		`2 [] [] []`,
+		`3 ∅ [] []`,
+		`4 ` + waiting + ` ["anna","boris"] [{"person":"boris","reportDate":"2026-11-12","shiftId":501},{"person":"anna","reportDate":"2026-11-11"}]`,
+	}, "\n"); got != want {
+		t.Fatalf("the mirror:\n%s\nwant\n%s", got, want)
+	}
+	reread := func(at time.Time) decisions.HubStatus {
+		t.Helper()
+		if _, err := s.RW.Exec(`UPDATE cursors SET value = '' WHERE name = 'hub:sale_decisions'`); err != nil {
+			t.Fatal(err)
+		}
+		return syncHub(t, s, c, at)
+	}
+	// The same places read again, nothing changed in Hub: nothing is written.
+	if st := reread(now.Add(5 * time.Minute)); st.Read != 4 || st.Changed != 0 {
+		t.Fatalf("the same places again %+v", st)
+	}
+	// Hub changes only the lists, at the same places: a dispute opens on 1, a share starts to wait on 2, and on 4 anna's
+	// share lands in a shift while Hub stops sending the waiting list (an older Hub again). 3 stays as it was.
+	feed.mu.Lock()
+	feed.decisions[1]["appealedPersons"] = []any{"anna"}
+	feed.decisions[2]["pendingDeliveries"] = []any{map[string]any{"person": "anna", "userId": 6, "since": "2026-11-12T08:00:00.000Z",
+		"reportDate": nil, "landsWith": "next_shift"}}
+	feed.decisions[4]["appliedDeliveries"] = []any{map[string]any{"person": "boris", "reportDate": "2026-11-12", "shiftId": 501},
+		map[string]any{"person": "anna", "reportDate": "2026-11-13", "shiftId": 502}}
+	delete(feed.decisions[4], "pendingDeliveries")
+	feed.mu.Unlock()
+	if st := reread(now.Add(10 * time.Minute)); st.Read != 4 || st.Changed != 3 {
+		t.Fatalf("only the lists changed %+v", st)
+	}
+	if got, want := mirror(), strings.Join([]string{
+		`1 ∅ ["anna"] []`,
+		`2 [{"person":"anna","userId":6,"since":"2026-11-12T08:00:00.000Z","reportDate":null,"landsWith":"next_shift"}] [] []`,
+		`3 ∅ [] []`,
+		`4 ∅ ["anna","boris"] [{"person":"boris","reportDate":"2026-11-12","shiftId":501},{"person":"anna","reportDate":"2026-11-13","shiftId":502}]`,
+	}, "\n"); got != want {
+		t.Fatalf("the mirror after the lists changed:\n%s\nwant\n%s", got, want)
+	}
+}
+
 // Hub's `limit` counts places, held ones too: a page that serves fewer changes than asked is not the end of the feed. One
 // held change must not stop the changes placed after it from being read.
 func TestAHeldChangeDoesNotStopTheDecisionsFeed(t *testing.T) {
