@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,8 +27,8 @@ import (
 // Active Hub decisions (hub_decision) are searched by state (not applied / not counted) across all sales on or after
 // settings.sale_decisions_hub_from, so a late decision for an already-paid period still surfaces. Frozen ledger tables
 // (sale_decisions, sale_questions) are never flagged.
-func hubFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, card Person, today string, f *flagger) error {
-	winFrom, winTo, err := hubFlagWindow(ctx, q, b, today)
+func hubFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, card Person, now time.Time, f *flagger) error {
+	winFrom, winTo, err := hubFlagWindow(ctx, q, b, ts.Date(now))
 	if err != nil {
 		return err
 	}
@@ -39,7 +40,13 @@ func hubFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, card Person
 	if err != nil {
 		return err
 	}
-	if err := hubDecisionFlags(ctx, q, b.Slug, card, hubFrom, isHubBasis, f); err != nil {
+	// A pending share bound to a shift is judged against the last day being paid, never against the scoped window
+	// (winTo runs through today): a shift after the period does not hold this payout.
+	periodTo := ""
+	if b.Period != nil {
+		periodTo = b.Period.To
+	}
+	if err := hubDecisionFlags(ctx, q, b.Slug, card, hubFrom, periodTo, now, isHubBasis, f); err != nil {
 		return err
 	}
 	if err := hubDisputedFlags(ctx, q, b.Slug, winFrom, winTo, isHubBasis, f); err != nil {
@@ -88,6 +95,8 @@ type hubDecisionRow struct {
 	appliedPerson        string
 	appliedReportDate    string
 	appliedDeliveriesRaw string
+	pendingDeliveriesRaw sql.NullString // NULL — a Hub that does not send pendingDeliveries
+	appealedPersonsRaw   string
 }
 
 type hubSaleInfo struct {
@@ -101,13 +110,31 @@ type hubSaleInfo struct {
 type countedSaleLine struct {
 	amount int64
 	net    int64
+	// byShift is the amount counted in each Hub shift's current report (hub_shift_reports.shift_id).
+	byShift map[int64]int64
 }
+
+// pendingWait is how long a share may wait for the recipient's next shift before it holds the payout.
+const pendingWait = 7 * 24 * time.Hour
 
 // hubDecisionFlags checks active owner, split, exclude and pot decisions from the switch day where this
 // person's expected share is not counted (or where this person's current Hub report still counts a sale awarded to
 // somebody else). Searched by state, not restricted to the payout window, so late decisions on already-paid periods
 // still block.
-func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card Person, hubFrom string, isHubBasis func(string, string) bool, f *flagger) error {
+//
+// For each decision, in this order:
+//  1. the person is in an open dispute or appeal about the sale (appealed_persons): blocks, even with a 0% share;
+//  2. a 0% share (pot and exclude give nobody a share) that the person's Hub report still counts: blocks;
+//  3. Hub delivered the share into a shift (appliedDeliveries[].shiftId): that shift's current report must count it
+//     at the expected amount, or it blocks, whatever other reports count;
+//  4. the counted amount matches the share: clear; a wrong non-zero amount blocks;
+//  5. Hub delivered the share without a shift (settled by hand, a post day, an older Hub): clear;
+//  6. the share waits (pendingDeliveries) for anything but the next shift, or longer than 7 days: blocks;
+//  7. it waits for an open shift dated within the period being paid (periodTo): blocks;
+//  8. it waits for the next shift: a note, not a blocker;
+//  9. no delivery record (declined, lost, or pending_deliveries NULL from an older Hub): blocks as before.
+func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card Person, hubFrom, periodTo string, now time.Time,
+	isHubBasis func(string, string) bool, f *flagger) error {
 	decisionsFrom, err := decisions.HubFrom(ctx, q)
 	if err != nil || decisionsFrom == "" {
 		return err
@@ -118,7 +145,7 @@ func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card P
 	}
 	rows, err := q.QueryContext(ctx, `SELECT id, COALESCE(transaction_ref, ''), COALESCE(page_label, ''), kind, shares,
 		COALESCE(said_at, ''), COALESCE(decided_at, ''), COALESCE(applied_person, ''), COALESCE(applied_report_date, ''),
-		COALESCE(applied_deliveries, '[]')
+		COALESCE(applied_deliveries, '[]'), pending_deliveries, COALESCE(appealed_persons, '[]')
 		FROM hub_sale_decisions WHERE state = ? AND kind IN (?, ?, ?, ?) ORDER BY id`,
 		hub.SaleDecisionActive, hub.SaleDecisionOwner, hub.SaleDecisionSplit, hub.SaleDecisionExclude, hub.SaleDecisionPot)
 	if err != nil {
@@ -128,7 +155,7 @@ func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card P
 	for rows.Next() {
 		var d hubDecisionRow
 		if err := rows.Scan(&d.id, &d.txRef, &d.pageLabel, &d.kind, &d.sharesRaw, &d.saidAt, &d.decidedAt,
-			&d.appliedPerson, &d.appliedReportDate, &d.appliedDeliveriesRaw); err != nil {
+			&d.appliedPerson, &d.appliedReportDate, &d.appliedDeliveriesRaw, &d.pendingDeliveriesRaw, &d.appealedPersonsRaw); err != nil {
 			rows.Close()
 			return err
 		}
@@ -160,6 +187,11 @@ func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card P
 		if err := json.Unmarshal([]byte(d.sharesRaw), &shares); err != nil {
 			return fmt.Errorf("hub_sale_decisions %d: shares: %w", d.id, err)
 		}
+		var appealedPersons []string
+		if err := json.Unmarshal([]byte(d.appealedPersonsRaw), &appealedPersons); err != nil {
+			return fmt.Errorf("hub_sale_decisions %d: appealed_persons: %w", d.id, err)
+		}
+		appealed := slices.Contains(appealedPersons, slug)
 		myPercent := 0
 		for _, sh := range shares {
 			if d.kind == hub.SaleDecisionPot || d.kind == hub.SaleDecisionExclude || sh.Percent <= 0 {
@@ -173,8 +205,9 @@ func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card P
 				myPercent += sh.Percent
 			}
 		}
-		// Fast path for decisions that give this person nothing: only relevant if their Hub-basis report still counts it.
-		if myPercent == 0 && (d.txRef == "" || len(countedLines) == 0) {
+		// Fast path for decisions that give this person nothing and no open dispute: only relevant if their Hub-basis
+		// report still counts it.
+		if myPercent == 0 && !appealed && (d.txRef == "" || len(countedLines) == 0) {
 			continue
 		}
 
@@ -184,9 +217,9 @@ func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card P
 				return err
 			}
 		}
+		refA, refB := info.refs.Either()
 		var countedMicros, lineNet int64
 		if d.txRef != "" && len(countedLines) > 0 {
-			refA, refB := info.refs.Either()
 			if c, ok := countedLines[refA]; ok {
 				countedMicros += c.amount
 				lineNet = c.net
@@ -200,8 +233,15 @@ func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card P
 				}
 			}
 		}
-		if myPercent == 0 && countedMicros == 0 {
-			continue
+		countedInShift := func(shift int64) int64 {
+			if d.txRef == "" {
+				return 0
+			}
+			n := countedLines[refA].byShift[shift]
+			if refB != refA {
+				n += countedLines[refB].byShift[shift]
+			}
+			return n
 		}
 
 		saleDay := info.day
@@ -225,7 +265,17 @@ func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card P
 		}
 		about := decisionSaleDesc(d.txRef, saleDay, page)
 
+		// 1. An open dispute or appeal holds the payout of both sides, the side with 0% too.
+		if appealed {
+			f.add("hub_decision", true, "решение хаба #%d (%s): по продаже открыт спор или апелляция с участием этого человека, "+
+				"выплату держать до решения в хабе", d.id, about)
+			continue
+		}
+		// 2. A 0% share: clear unless the person's Hub report still counts the sale (a refund line too).
 		if myPercent == 0 {
+			if countedMicros == 0 {
+				continue
+			}
 			f.add("hub_decision", true, "решение хаба #%d (%s): доля этому человеку 0%%, но действующий отчёт хаба считает %s",
 				d.id, about, money.Micros(countedMicros).Cents())
 			continue
@@ -237,11 +287,22 @@ func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card P
 				return fmt.Errorf("hub_sale_decisions %d: applied_deliveries: %w", d.id, err)
 			}
 		}
-		appliedForMe := d.appliedPerson == slug
-		if !appliedForMe {
-			for _, del := range appliedDeliveries {
-				if del.Person != nil && *del.Person == slug {
-					appliedForMe = true
+		var myApplied *hub.SaleDecisionApplied
+		for i, del := range appliedDeliveries {
+			if del.Person != nil && *del.Person == slug {
+				myApplied = &appliedDeliveries[i]
+				break
+			}
+		}
+		var myPending *hub.SaleDecisionPending
+		if d.pendingDeliveriesRaw.Valid {
+			var pending []hub.SaleDecisionPending
+			if err := json.Unmarshal([]byte(d.pendingDeliveriesRaw.String), &pending); err != nil {
+				return fmt.Errorf("hub_sale_decisions %d: pending_deliveries: %w", d.id, err)
+			}
+			for i, p := range pending {
+				if p.Person != nil && *p.Person == slug {
+					myPending = &pending[i]
 					break
 				}
 			}
@@ -251,25 +312,52 @@ func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card P
 		expectedMicros := netMicros/100*int64(myPercent) + (netMicros%100)*int64(myPercent)/100
 		countedOK := d.txRef != "" && shareCounted(countedMicros, expectedMicros, netKnown)
 		hubDay := hubDayOf(saleDay)
-		if hubDay {
-			// On a Hub-basis day, each participant's share is verified against their own active Hub report; an explicit
-			// per-recipient application can account for an absent line, but cannot correct a mismatched amount.
-			if countedOK || (countedMicros == 0 && appliedForMe) {
-				continue
-			}
-		} else {
-			// On a post-basis day, per-recipient appliedDeliveries clear only the confirmed recipient when present;
-			// legacy single-receipt decisions without appliedDeliveries fall back to applied_person / applied_report_date.
-			legacyApplied := len(appliedDeliveries) == 0 && (d.appliedPerson != "" || d.appliedReportDate != "")
-			if countedOK || (countedMicros == 0 && (appliedForMe || legacyApplied)) {
-				continue
-			}
-		}
-
 		shareText := fmt.Sprintf("доля %d%%", myPercent)
 		if netKnown {
 			shareText = fmt.Sprintf("доля %d%% (%s)", myPercent, money.Micros(expectedMicros).Cents())
 		}
+
+		// 3. Delivered into a shift: that shift's report must count it, whatever else counts the sale.
+		if myApplied != nil && myApplied.ShiftID != nil {
+			shift := *myApplied.ShiftID
+			inShift := countedInShift(shift)
+			if d.txRef == "" || !shareCounted(inShift, expectedMicros, netKnown) {
+				why := "действующий отчёт этой смены её не учитывает"
+				if inShift != 0 {
+					why = "а в действующем отчёте этой смены учтено " + money.Micros(inShift).Cents()
+				}
+				f.add("hub_decision", true, "решение хаба #%d (%s): %s, хаб отметил доставку в смену %d, %s",
+					d.id, about, shareText, shift, why)
+				continue
+			}
+		}
+		// 4. Counted: the amount must be the share.
+		if countedOK {
+			continue
+		}
+		if countedMicros == 0 {
+			// 5. Delivered without a shift: the owner settled it by hand, a post day, or an older Hub.
+			if (myApplied != nil && myApplied.ShiftID == nil) || d.appliedPerson == slug {
+				continue
+			}
+			// 6–8. The share still waits to land.
+			if myPending != nil {
+				why, blocks := pendingVerdict(*myPending, periodTo, now)
+				if blocks {
+					f.add("hub_decision", true, "решение хаба #%d (%s): %s %s", d.id, about, shareText, why)
+				} else {
+					f.add("hub_decision_pending", false, "решение хаба #%d (%s): %s %s", d.id, about, shareText, why)
+				}
+				continue
+			}
+			// On a post-basis day, legacy single-receipt decisions without appliedDeliveries fall back to applied_person /
+			// applied_report_date.
+			if !hubDay && len(appliedDeliveries) == 0 && (d.appliedPerson != "" || d.appliedReportDate != "") {
+				continue
+			}
+		}
+
+		// 9. No delivery record: as conservative as before.
 		var why string
 		switch {
 		case countedMicros != 0:
@@ -282,6 +370,38 @@ func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card P
 		f.add("hub_decision", true, "решение хаба #%d (%s): %s — %s", d.id, about, shareText, why)
 	}
 	return nil
+}
+
+// pendingVerdict judges a share that waits to land (steps 6–8 of hubDecisionFlags): what to say after the share, and
+// whether it holds the payout. Only a share bound for the person's next shift, waiting at most 7 days, and not for an
+// open shift dated within the period being paid lets the payout go.
+func pendingVerdict(p hub.SaleDecisionPending, periodTo string, now time.Time) (string, bool) {
+	switch p.LandsWith {
+	case hub.SaleLandsNextShift:
+	case hub.SaleLandsOwner:
+		return "ждёт доставки, сажает владелец (человек ушёл или долю держит владелец): решить в хабе", true
+	case hub.SaleLandsPost:
+		return "ждёт доставки на день поста: сверить с постом и отметить в хабе", true
+	default:
+		return fmt.Sprintf("ждёт доставки, хаб не сказал куда (%q): решить в хабе", p.LandsWith), true
+	}
+	since, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(p.Since))
+	if err != nil {
+		if since, err = ts.Parse(strings.TrimSpace(p.Since)); err != nil {
+			return fmt.Sprintf("ждёт доставки, время %q не разобрать: решить в хабе", p.Since), true
+		}
+	}
+	if now.Sub(since) > pendingWait {
+		return fmt.Sprintf("ждёт доставки с %s, дольше 7 дней: решить в хабе", ddmm(ts.Date(since))), true
+	}
+	if p.ReportDate != nil && *p.ReportDate != "" && periodTo != "" && *p.ReportDate <= periodTo {
+		return fmt.Sprintf("ждёт сдачи смены за %s, она внутри оплачиваемого периода (по %s): сначала сдать смену",
+			ddmm(*p.ReportDate), ddmm(periodTo)), true
+	}
+	if p.ReportDate != nil && *p.ReportDate != "" {
+		return fmt.Sprintf("придёт в следующую смену (за %s)", ddmm(*p.ReportDate)), false
+	}
+	return "придёт в следующую смену", false
 }
 
 // hubDisputedFlags flags every disputed line (disputed = 1, even with zero amount or NULL claimed_micros) in this
@@ -652,7 +772,8 @@ func personHubUserIDs(ctx context.Context, q ledger.Querier, slug string, card P
 }
 
 // personCountedHubLines reads the counted, non-disputed lines of this person's current valid Hub-basis reports
-// (report_date >= hubFrom) and the set of dates of their current valid Hub-basis reports.
+// (report_date >= hubFrom), summed per sale and per Hub shift, and the set of dates of their current valid Hub-basis
+// reports.
 func personCountedHubLines(ctx context.Context, q ledger.Querier, slug, hubFrom string) (map[string]countedSaleLine, map[string]bool, error) {
 	lines := map[string]countedSaleLine{}
 	days := map[string]bool{}
@@ -677,22 +798,29 @@ func personCountedHubLines(ctx context.Context, q ledger.Querier, slug, hubFrom 
 		return nil, nil, err
 	}
 
-	rows, err = q.QueryContext(ctx, `SELECT l.transaction_ref, SUM(l.amount_micros), MAX(l.net_micros)
+	rows, err = q.QueryContext(ctx, `SELECT l.transaction_ref, r.shift_id, SUM(l.amount_micros), MAX(l.net_micros)
 		FROM hub_shift_report_lines l JOIN hub_shift_reports r ON r.id = l.report_id
 		WHERE r.person = ? AND r.current = 1 AND r.problem IS NULL
 		  AND r.report_date >= ?
 		  AND l.counted = 1 AND l.disputed = 0 AND l.amount_micros <> 0
-		GROUP BY l.transaction_ref`, slug, hubFrom)
+		GROUP BY l.transaction_ref, r.shift_id`, slug, hubFrom)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var ref string
-		var c countedSaleLine
-		if err := rows.Scan(&ref, &c.amount, &c.net); err != nil {
+		var shift, amount, net int64
+		if err := rows.Scan(&ref, &shift, &amount, &net); err != nil {
 			return nil, nil, err
 		}
+		c, seen := lines[ref]
+		if !seen {
+			c = countedSaleLine{net: net, byShift: map[int64]int64{}}
+		}
+		c.amount += amount
+		c.net = max(c.net, net)
+		c.byShift[shift] += amount
 		lines[ref] = c
 	}
 	return lines, days, rows.Err()

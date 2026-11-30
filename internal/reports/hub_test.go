@@ -240,6 +240,31 @@ func TestAHubVersionWhoseSumsDoNotAddUpIsAProblem(t *testing.T) {
 	}
 }
 
+// A version Hub writes itself through the Telegram door (a system version after a verdict) may carry no Telegram
+// message: telegramMessageRef null or empty is stored like any other version, not a problem.
+func TestATelegramDoorVersionWithoutAMessageIsStored(t *testing.T) {
+	s := book(t)
+	ctx := context.Background()
+	item := func(id int64, ref any) json.RawMessage {
+		return raw(t, map[string]any{"id": id, "person": "anna", "hubUserId": 41, "shiftId": id, "reportDate": "2026-11-10", "version": 1,
+			"submittedAt": "2026-11-10T20:00:00Z", "door": "telegram", "telegramMessageRef": ref, "totalMills": 12_000,
+			"pages": []any{map[string]any{"pageLabel": "page-a", "amountMills": 12_000}},
+			"lines": []any{map[string]any{"transactionId": 2000 + id, "pageLabel": "page-a", "group": "mine", "netMills": 12_000,
+				"ruleShareMills": 12_000, "ruleHome": "shift", "ruleReason": "holder", "statement": nil, "shareWithUserId": nil, "note": nil,
+				"amountMills": 12_000, "added": false, "disputed": false}},
+			"offPlatform": []any{}, "comment": "", "dayPaid": nil, "ruleVersion": "c2"})
+	}
+	_, c := newStubHub(t, []json.RawMessage{item(1, nil), item(2, "")})
+	st, err := SyncHub(ctx, s, c, hubNow)
+	if err != nil || st.Stored != 2 || st.Problems != 0 {
+		t.Fatalf("status %+v %v", st, err)
+	}
+	if got, want := lines(t, s, `SELECT id, door, COALESCE(telegram_message_ref, '∅'), problem IS NULL, current FROM hub_shift_reports ORDER BY id`),
+		"1 telegram ∅ 1 1\n2 telegram  1 1"; got != want {
+		t.Fatalf("versions:\n%s\nwant\n%s", got, want)
+	}
+}
+
 // An older Hub has no feed: 404 is «nothing yet», a pass that succeeds and says so; a refused key fails the pass.
 func TestAHubWithoutTheFeedIsNothingYet(t *testing.T) {
 	s := book(t)

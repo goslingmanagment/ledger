@@ -51,6 +51,25 @@ type SaleDecisionShare struct {
 type SaleDecisionApplied struct {
 	Person     *string `json:"person"`
 	ReportDate string  `json:"reportDate"`
+	// ShiftID is Hub's shift whose report the share landed in; nil — no shift (the owner settled it by hand, a post day, or
+	// a Hub that does not say). omitempty keeps the stored JSON of a delivery without a shift as it was.
+	ShiftID *int64 `json:"shiftId,omitempty"`
+}
+
+// Where a pending share lands (SaleDecisionPending.LandsWith).
+const (
+	SaleLandsNextShift = "next_shift" // the recipient's next shift report of the page's model
+	SaleLandsOwner     = "owner"      // the owner lands it by hand: the person left, or the owner holds the share
+	SaleLandsPost      = "post"       // a post day: checked against the post
+)
+
+// SaleDecisionPending is a recipient's share that has not landed in a report yet.
+type SaleDecisionPending struct {
+	Person     *string `json:"person"` // the ledger's people.slug; null — a login no person holds
+	UserID     int64   `json:"userId"`
+	Since      string  `json:"since"`      // when the share started to wait (Hub's decidedAt), RFC 3339
+	ReportDate *string `json:"reportDate"` // the open shift's report date the share is bound to; null — no shift yet
+	LandsWith  string  `json:"landsWith"`  // next_shift, owner, post; anything else is unknown
 }
 
 // SaleDecision is a decision as it is now.
@@ -71,7 +90,12 @@ type SaleDecision struct {
 	Note              *string               `json:"note"`
 	Applied           *SaleDecisionApplied  `json:"applied"`
 	AppliedDeliveries []SaleDecisionApplied `json:"appliedDeliveries,omitempty"`
-	LedgerDecisionID  *int64                `json:"ledgerDecisionId"`
+	// PendingDeliveries are the shares still waiting to land. nil — a Hub that does not send the list (absent or null):
+	// the payout checks stay as conservative as before; an empty list — nothing waits.
+	PendingDeliveries *[]SaleDecisionPending `json:"pendingDeliveries"`
+	// AppealedPersons are the codes of the people in an open dispute or appeal (sale_claims state owner) about the sale.
+	AppealedPersons  []string `json:"appealedPersons"`
+	LedgerDecisionID *int64   `json:"ledgerDecisionId"`
 }
 
 // SaleDecisionChange is one change in the feed.

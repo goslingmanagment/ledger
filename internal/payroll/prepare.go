@@ -347,7 +347,7 @@ func PreparePayout(ctx context.Context, db *sql.DB, slug string, now time.Time) 
 	if err := unenteredFlags(ctx, tx, slug, oldest, f); err != nil {
 		return b, err
 	}
-	if err := hubFlags(ctx, tx, &b, card, today, f); err != nil {
+	if err := hubFlags(ctx, tx, &b, card, now, f); err != nil {
 		return b, err
 	}
 	periodTo := ""
