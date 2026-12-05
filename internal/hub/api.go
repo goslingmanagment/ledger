@@ -67,6 +67,8 @@ type Checked struct {
 // available at once, «исключить» is dropped with a note; hold types are available after hold_days.
 // A refund the platform linked to its payment (linkedRefunds) needs no decision: a cancel in the hold drops
 // both rows with a note, a later one is a negative payment at its accounting instant, available at once.
+// With hub_refunds_from a refund-shaped minus dated before it (linked or not, without a decision) is history: a
+// note in its window, never a row, a deduction or a refusal.
 // Any other type without a decision, a non-USD row or another negative without «возврат» refuses the page.
 // A page with a start in hub_exceptions has no rows before it, so the window starts there at most.
 // Rows knows the page as it stood at to (RowsAsOf).
@@ -87,6 +89,10 @@ func RowsAsOf(ctx context.Context, q ledger.Querier, page string, from, to, cut 
 		return out, err
 	}
 	holdTypes, err := set.Set("hold_types")
+	if err != nil {
+		return out, err
+	}
+	refundsFrom, err := set.OptionalTime(SettingRefundsFrom)
 	if err != nil {
 		return out, err
 	}
@@ -114,7 +120,7 @@ func RowsAsOf(ctx context.Context, q ledger.Querier, page string, from, to, cut 
 	if err != nil {
 		return out, err
 	}
-	lk, err := linkedRefunds(ctx, q, page, ex, holdTypes, hold)
+	lk, err := linkedRefunds(ctx, q, page, ex, holdTypes, hold, refundsFrom)
 	if err != nil {
 		return out, err
 	}
@@ -156,6 +162,11 @@ func RowsAsOf(ctx context.Context, q ledger.Querier, page string, from, to, cut 
 				continue
 			}
 		}
+		if !refundsFrom.IsZero() && !has && net < 0 && refundBase(r.ref.String) != "" && r.typ.Valid &&
+			refundTypes[r.typ.String] && r.cur.Valid && r.cur.String == "USD" && r.at.Before(refundsFrom) {
+			out.Notes = append(out.Notes, historicalNote(page, r.net.Int64, r.at)) // history without a link
+			continue
+		}
 		if (!has && !(r.typ.Valid && holdTypes[r.typ.String])) || !(r.cur.Valid && r.cur.String == "USD") ||
 			(net < 0 && !(has && e.Decision == "возврат")) {
 			return Checked{}, refusef("хаб %s: строка %s %s %s %.2f (ref %s) — холд или решение не известны, разобрать в "+
@@ -169,6 +180,12 @@ func RowsAsOf(ctx context.Context, q ledger.Querier, page string, from, to, cut 
 		out.Rows = append(out.Rows, row)
 	}
 	for _, l := range lk.sorted {
+		if l.Historical {
+			if !l.At.Before(a) && l.At.Before(to) {
+				out.Notes = append(out.Notes, historicalNote(page, l.NetMills, l.At))
+			}
+			continue
+		}
 		if l.Cancel || !known(l) || l.At.Before(a) || !l.At.Before(to) {
 			continue
 		}
