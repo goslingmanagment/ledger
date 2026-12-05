@@ -87,6 +87,14 @@ func (s Settings) Time(key string) (time.Time, error) {
 	return t, nil
 }
 
+// OptionalTime is Time for a setting that may be unset: no key or a blank value is the zero time, not an error.
+func (s Settings) OptionalTime(key string) (time.Time, error) {
+	if strings.TrimSpace(s.raw[key]) == "" {
+		return time.Time{}, nil
+	}
+	return s.Time(key)
+}
+
 // List is a comma-separated list of non-empty words.
 func (s Settings) List(key string) ([]string, error) {
 	v, err := s.str(key)
@@ -135,7 +143,7 @@ var settingKinds = map[string]string{
 	"fansly_payout_methods": "list", "hold_types": "list",
 	"hub_model_slugs": "map", "tab_aliases": "map", "sheet_pages": "map",
 	"owner_salary_rate": "owner_rates", "category_caps": "caps",
-	SettingReportTopics: "report_topics", SettingReportAuthors: "report_authors",
+	SettingReportTopics: "report_topics", SettingReportAuthors: "report_authors", SettingRefundsFrom: "time",
 }
 
 func checkSetting(key, value string) error {

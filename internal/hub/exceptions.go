@@ -148,7 +148,8 @@ func ParseExceptions(name string, raw []byte) (Exceptions, error) {
 		case "row":
 			ref, when, net, dec := cells[1], cells[2], cells[3], cells[4]
 			_, known := decisionTypes[dec]
-			if !isDigits(ref) || !known || !netCellRe.MatchString(net) {
+			// a platform refund's ref is its payment's with a suffix: <digits>:reversal or <digits>:chargeback
+			if !(isDigits(ref) || isDigits(refundBase(ref))) || !known || !netCellRe.MatchString(net) {
 				return bad(n, fmt.Sprintf("ref «%s» (цифры), net «%s» (0.00), решение «%s» (из %s)", ref, net, dec, decisionList))
 			}
 			at, err := parseUTC(when)

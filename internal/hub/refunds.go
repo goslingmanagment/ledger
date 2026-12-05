@@ -22,6 +22,10 @@ var refundSuffixes = []string{":reversal", ":chargeback"}
 // refundTypes are the row types such a minus has.
 var refundTypes = map[string]bool{"refund": true, "chargeback": true}
 
+// SettingRefundsFrom is the cutoff of fan refunds: a minus dated before it is history the closed and settled months
+// already lived with, so ledger never deducts it and only notes it in its own month. Unset — no cutoff.
+const SettingRefundsFrom = "hub_refunds_from"
+
 // Refund is a linked fan refund that a result of Rows accounts for.
 type Refund struct {
 	Page     string    `json:"page"`
@@ -33,6 +37,8 @@ type Refund struct {
 	Learned  time.Time `json:"learned"`  // the first event of the refund's row
 	At       time.Time `json:"at"`       // the accounting instant; for a cancel, the payment's
 	Cancel   bool      `json:"cancel"`   // learned before the payment's hold ended: the payment never happened
+	// Historical is a refund dated before hub_refunds_from: At is its own date, nothing is deducted, the payment stands.
+	Historical bool `json:"historical,omitempty"`
 }
 
 // mirrorTx is a row of hub_transactions with the hub's own instant.
@@ -148,8 +154,12 @@ func lockedMonths(ctx context.Context, q ledger.Querier) (map[string]time.Time, 
 // platform's date: the refund's own occurredAt when it differs from the payment's (this hub source copies the
 // payment's), else when ledger learned it; a platform date in a month closed before ledger learned it is moved to
 // that moment, so a closed month never moves.
+//
+// With a cutoff (refundsFrom, hub_refunds_from) a link dated before it is Historical at its own date: the payment
+// stands and nothing is deducted. A minus that copies the payment's date is dated by when ledger learned it, so a
+// refund learned after the cutoff of a payment made before it is still deducted.
 func linkedRefunds(ctx context.Context, q ledger.Querier, page string, ex Exceptions, holdTypes map[string]bool,
-	hold time.Duration) (links, error) {
+	hold time.Duration, refundsFrom time.Time) (links, error) {
 	out := links{byRefund: map[string]*Refund{}, byPayment: map[string]*Refund{}, refRows: map[string]mirrorTx{}}
 	rows, err := q.QueryContext(ctx, `SELECT key, net_mills, currency, type, ref, event_id, fields FROM hub_transactions
 		WHERE page_label = ? AND net_mills < 0 AND (ref GLOB '*:reversal' OR ref GLOB '*:chargeback')`, page)
@@ -211,6 +221,12 @@ func linkedRefunds(ctx context.Context, q ledger.Querier, page string, ex Except
 			continue
 		}
 		r := &Refund{Page: page, Key: m.key, Of: p.key, Type: p.typ.String, NetMills: m.net.Int64, Paid: p.at, Learned: learned}
+		if !refundsFrom.IsZero() && m.at.Before(refundsFrom) && (!m.at.Equal(p.at) || learned.Before(refundsFrom)) {
+			r.Historical, r.At = true, m.at
+			out.byRefund[m.key], out.refRows[m.key] = r, m // the payment's row stays an ordinary payment
+			out.sorted = append(out.sorted, r)
+			continue
+		}
 		if learned.Before(p.at.Add(hold)) && !closedBy(p.at, learned) {
 			r.Cancel, r.At = true, p.at
 		} else {
@@ -235,6 +251,12 @@ func linkedRefunds(ctx context.Context, q ledger.Querier, page string, ex Except
 func (r *Refund) cancelNote() string {
 	return fmt.Sprintf("%s: платёж %s $%.2f отменён в холде (узнали %s)", r.Page, r.Paid.In(ts.MSK).Format("02.01"),
 		float64(-r.NetMills)/1000, r.Learned.In(ts.MSK).Format("02.01"))
+}
+
+// historicalNote is the card's note about a minus dated before hub_refunds_from, linked or not.
+func historicalNote(page string, netMills int64, at time.Time) string {
+	return fmt.Sprintf("%s: исторический возврат $%.2f от %s (до отсечки), не вычитается", page, float64(-netMills)/1000,
+		at.In(ts.MSK).Format("02.01.2006"))
 }
 
 func (r *Refund) refundNote() string {
