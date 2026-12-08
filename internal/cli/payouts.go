@@ -134,12 +134,13 @@ func printPayouts(out *bufio.Writer, ans payroll.PayoutsAnswer, detail bool) {
 
 func init() {
 	Command(Cmd{Name: "payout prepare", Run: payoutPrepare,
-		Summary: "выплата человеку, шаг 1 (GET /v1/payouts/prepare): сумма, дни, блоки, флаги и текст сообщения; ничего не пишет: <код> [--json]"})
+		Summary: "выплата человеку, шаг 1 (GET /v1/payouts/prepare): сумма, дни, блоки, флаги и текст сообщения; ничего не пишет: <код> [--sync] [--json]"})
 }
 
 func payoutPrepare(ctx context.Context, args []string) error {
 	fs := Flags("payout prepare")
 	asJSON := fs.Bool("json", false, "ответ API как есть")
+	doSync := fs.Bool("sync", false, "сначала обновить снимок вычетов чарджбэков из хаба")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -150,6 +151,12 @@ func payoutPrepare(ctx context.Context, args []string) error {
 	c, err := apiClient()
 	if err != nil {
 		return err
+	}
+	if *doSync {
+		var syncAns map[string]any
+		if err := c.Do(ctx, http.MethodPost, "/v1/hub/clawbacks/sync", nil, &syncAns); err != nil {
+			return apiError(err)
+		}
 	}
 	var b payroll.PayoutBrief
 	if err := c.Do(ctx, http.MethodGet, "/v1/payouts/prepare?person="+url.QueryEscape(pos[0]), nil, &b); err != nil {

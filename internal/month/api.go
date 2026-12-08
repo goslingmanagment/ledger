@@ -42,7 +42,7 @@ func PrepareCover(ctx context.Context, q ledger.Querier, in Inputs) (*Cover, []T
 	if err != nil {
 		return nil, nil, "", err
 	}
-	cv, err := BuildCover(cfg, DBSource{Ctx: ctx, Q: q}, rows, in.AsOf)
+	cv, err := BuildCover(cfg, DBSource{Ctx: ctx, Q: q, DocsAsOf: in.DocsAsOf}, rows, in.AsOf)
 	if err != nil {
 		return nil, nil, "", err
 	}

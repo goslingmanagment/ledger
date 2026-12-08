@@ -224,6 +224,75 @@ func (c *Client) do(ctx context.Context, what string, dataset bool, method, path
 	}
 }
 
+// getWithETag performs a GET request with an optional If-None-Match header and month.py retry discipline.
+// When the server replies 304 Not Modified, notModified is true and raw is nil.
+func (c *Client) getWithETag(ctx context.Context, what, path, ifNoneMatch string) (raw []byte, etag string, notModified bool, err error) {
+	for attempt := 0; ; attempt++ {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
+		if reqErr != nil {
+			return nil, "", false, &Refusal{Msg: fmt.Sprintf("хаб %s: %v", what, reqErr)}
+		}
+		req.Header.Set("Authorization", "Bearer "+c.key)
+		req.Header.Set("Accept", "application/json")
+		if ifNoneMatch != "" {
+			req.Header.Set("If-None-Match", ifNoneMatch)
+		}
+		resp, doErr := c.HTTP.Do(req)
+		c.Calls++
+		var cerr *callError
+		if doErr != nil {
+			var ne net.Error
+			code := "network_error"
+			if errors.As(doErr, &ne) && ne.Timeout() {
+				code = "timeout"
+			}
+			if ctx.Err() != nil {
+				code = "aborted"
+			}
+			msg := doErr.Error()
+			var ue *url.Error
+			if errors.As(doErr, &ue) {
+				msg = ue.Err.Error()
+			}
+			cerr = &callError{code: code, message: "Network error calling GET " + path + ": " + msg}
+		} else {
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+			resp.Body.Close()
+			if readErr != nil {
+				cerr = &callError{status: resp.StatusCode, code: "network_error", message: readErr.Error()}
+			} else if resp.StatusCode == http.StatusNotModified {
+				return nil, resp.Header.Get("ETag"), true, nil
+			} else if resp.StatusCode == http.StatusOK {
+				return body, resp.Header.Get("ETag"), false, nil
+			} else {
+				cerr = &callError{status: resp.StatusCode, message: fmt.Sprintf("GET %s failed with %d", path, resp.StatusCode)}
+				var env struct {
+					Error   any `json:"error"`
+					Message any `json:"message"`
+				}
+				if json.Unmarshal(body, &env) == nil {
+					if s, ok := env.Error.(string); ok {
+						cerr.code = s
+					}
+					if s, ok := env.Message.(string); ok {
+						cerr.message = s
+					}
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			return nil, "", false, ctx.Err()
+		}
+		if attempt < 3 && cerr.retryable() {
+			if err := c.Sleep(ctx, time.Duration(30*(attempt+1))*time.Second); err != nil {
+				return nil, "", false, err
+			}
+			continue
+		}
+		return nil, "", false, &Refusal{Msg: fmt.Sprintf("хаб %s: %s", what, cerr), Status: cerr.status}
+	}
+}
+
 // ---- the envelope ----
 
 type captureFloor struct {

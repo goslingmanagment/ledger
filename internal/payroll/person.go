@@ -99,6 +99,20 @@ type PersonPayChecks struct {
 	LastRebuildAt *string `json:"lastRebuildAt"`
 }
 
+// PersonDeduction is one chargeback deduction or restore on the person's debt (no rate, no base revenue).
+type PersonDeduction struct {
+	EventID      int64  `json:"eventId"`
+	Kind         string `json:"kind"` // deduct, restore
+	Date         string `json:"date"`
+	ReportDate   string `json:"reportDate"`
+	PageLabel    string `json:"pageLabel"`
+	FanName      string `json:"fanName"`
+	AmountMicros int64  `json:"amountMicros"`
+	WaivedMicros int64  `json:"waivedMicros,omitempty"`
+	State        string `json:"state"` // open, settled, returned
+	SettledBy    []int  `json:"settledBy"`
+}
+
 // PersonPayAnswer is the reply of GET /v1/payouts/person.
 type PersonPayAnswer struct {
 	OK          bool   `json:"ok"`
@@ -119,6 +133,7 @@ type PersonPayAnswer struct {
 	LastPayout       *PersonPayout      `json:"lastPayout"` // the latest payout ever, null — none yet
 	Days             []PersonDay        `json:"days"`
 	Adjustments      []PersonAdjustment `json:"adjustments"` // dated in the window
+	Deductions       []PersonDeduction  `json:"deductions"`  // open deductions/restores and those in the window
 	Payouts          []PersonPayout     `json:"payouts"`     // dated in the window
 	Checks           PersonPayChecks    `json:"checks"`
 }
@@ -128,7 +143,7 @@ type PersonPayAnswer struct {
 // is of this person; ErrNoPayoutPerson when the code names nobody with a payout tab.
 func ReadPersonPay(ctx context.Context, db *sql.DB, slug, from, to string, now time.Time) (PersonPayAnswer, error) {
 	ans := PersonPayAnswer{OK: true, Person: slug, From: from, To: to, GeneratedAt: ts.Format(now), Days: []PersonDay{},
-		Adjustments: []PersonAdjustment{}, Payouts: []PersonPayout{}}
+		Adjustments: []PersonAdjustment{}, Deductions: []PersonDeduction{}, Payouts: []PersonPayout{}}
 	tx, err := db.BeginTx(ctx, nil) // on the read pool: one snapshot
 	if err != nil {
 		return ans, err
@@ -168,6 +183,9 @@ func ReadPersonPay(ctx context.Context, db *sql.DB, slug, from, to string, now t
 		return ans, err
 	}
 	if ans.Adjustments, err = personAdjustments(ctx, tx, slug, from, to); err != nil {
+		return ans, err
+	}
+	if ans.Deductions, err = personDeductions(ctx, tx, slug, from, to); err != nil {
 		return ans, err
 	}
 	payouts, err := personPayouts(ctx, tx, slug)
@@ -318,14 +336,14 @@ func uniqueIDs(ids []int64) []int64 {
 }
 
 // personAdjustments reads the active manual postings on the person's debt dated in the window: what is neither a day,
-// nor a payout, nor the opening debt, nor a reversal.
+// nor a payout, nor the opening debt, nor a chargeback clawback/restore, nor a reversal.
 func personAdjustments(ctx context.Context, q ledger.Querier, slug, from, to string) ([]PersonAdjustment, error) {
 	rows, err := q.QueryContext(ctx, `SELECT substr(e.effective_at, 1, 10), -SUM(l.amount), e.memo, d.num
 		FROM entries e JOIN lines l ON l.entry_id = e.id LEFT JOIN documents d ON d.id = e.document_id
-		WHERE l.account = ? AND e.kind NOT IN (?, ?, ?) AND e.reverses_id IS NULL
+		WHERE l.account = ? AND e.kind NOT IN (?, ?, ?, ?, ?) AND e.reverses_id IS NULL
 		  AND substr(e.effective_at, 1, 10) BETWEEN ? AND ?
 		  AND NOT EXISTS (SELECT 1 FROM entries r WHERE r.reverses_id = e.id)
-		GROUP BY e.id ORDER BY e.effective_at, e.id`, "payable:"+slug, KindAccrual, KindClearing, KindOpening, from, to)
+		GROUP BY e.id ORDER BY e.effective_at, e.id`, "payable:"+slug, KindAccrual, KindClearing, KindOpening, KindClawback, KindClawbackRestore, from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -342,6 +360,49 @@ func personAdjustments(ctx context.Context, q ledger.Querier, slug, from, to str
 			a.Document = &n
 		}
 		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func personDeductions(ctx context.Context, q ledger.Querier, slug, from, to string) ([]PersonDeduction, error) {
+	rows, err := q.QueryContext(ctx, `SELECT pc.event_id, pc.kind, pc.date, pc.report_date,
+		COALESCE(hc.page_label, ''), COALESCE(hc.fan_name, ''), pc.amount, pc.unpaid,
+		COALESCE(hc.waived_micros, 0), pc.settled_by
+		FROM payable_clawbacks pc
+		LEFT JOIN hub_clawbacks hc ON hc.id = pc.clawback_id
+		WHERE pc.person = ? AND (pc.unpaid <> 0 OR pc.date BETWEEN ? AND ? OR pc.report_date BETWEEN ? AND ?)
+		ORDER BY pc.report_date DESC, pc.entry_id DESC`, slug, from, to, from, to)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PersonDeduction{}
+	for rows.Next() {
+		var d PersonDeduction
+		var unpaid int64
+		var settledRaw string
+		if err := rows.Scan(&d.EventID, &d.Kind, &d.Date, &d.ReportDate, &d.PageLabel, &d.FanName, &d.AmountMicros, &unpaid, &d.WaivedMicros, &settledRaw); err != nil {
+			return nil, err
+		}
+		var nums []int
+		if err := json.Unmarshal([]byte(settledRaw), &nums); err != nil {
+			return nil, fmt.Errorf("payable_clawbacks %s: settled_by: %w", slug, err)
+		}
+		if nums == nil {
+			nums = []int{}
+		}
+		d.SettledBy = nums
+		switch {
+		case d.Kind == "restore" && unpaid == 0:
+			d.State = "returned"
+		case d.Kind == "restore":
+			d.State = "returned"
+		case unpaid != 0:
+			d.State = "open"
+		default:
+			d.State = "settled"
+		}
+		out = append(out, d)
 	}
 	return out, rows.Err()
 }

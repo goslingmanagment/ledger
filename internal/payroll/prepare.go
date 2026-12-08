@@ -66,7 +66,9 @@ const (
 	LineUnsplit   = "unsplit"   // the part of the debt the days do not explain (payable_days behind the books)
 	// LineRounding pays nothing: it shows what the lines' own cents leave of the total in cents, so the shown
 	// lines add up to it. It is no day, no week block and no part of the FIFO.
-	LineRounding = "rounding"
+	LineRounding  = "rounding"
+	LineDeduction = "deduction" // open chargeback deduction (negative)
+	LineRestore   = "restore"   // open restore of a previously settled deduction (positive)
 )
 
 // PrepareDay is one unpaid day of a line.
@@ -140,6 +142,11 @@ type PrepareSuggestion struct {
 	Note             string `json:"note"`
 }
 
+// PrepareChargebacks carries Hub snapshot freshness metadata for Workboard sync locking.
+type PrepareChargebacks struct {
+	Rev int64 `json:"rev"`
+}
+
 // PayoutBrief is the reply of GET /v1/payouts/prepare.
 type PayoutBrief struct {
 	OK           bool               `json:"ok"`
@@ -161,9 +168,10 @@ type PayoutBrief struct {
 	Suggestion   *PrepareSuggestion `json:"suggestion"`
 	// Message is the text to the person (the template of the finance skill) with the exact amount; the
 	// placeholder stands where the amount sent goes. Empty when there is nothing to pay.
-	Message     string       `json:"message"`
-	Placeholder string       `json:"placeholder"`
-	Checks      PayoutChecks `json:"checks"`
+	Message     string              `json:"message"`
+	Placeholder string              `json:"placeholder"`
+	Checks      PayoutChecks        `json:"checks"`
+	Chargebacks *PrepareChargebacks `json:"chargebacks,omitempty"`
 	// PendingChanges are the person's paid days whose change waits for the owner (under the reports).
 	PendingChanges []PendingOut `json:"pendingChanges"`
 }
@@ -303,8 +311,12 @@ func PreparePayout(ctx context.Context, db *sql.DB, slug string, now time.Time) 
 	if err != nil {
 		return b, err
 	}
+	clawbacks, err := prepareClawbacks(ctx, tx, slug)
+	if err != nil {
+		return b, err
+	}
 	oldest := "" // nothing owed: every «не занесено» counts
-	if len(unpaid) > 0 && b.AmountMicros > 0 {
+	if len(unpaid) > 0 && (b.AmountMicros > 0 || len(clawbacks) > 0) {
 		b.Period = &PreparePeriod{From: unpaid[0].date, To: unpaid[0].date}
 		for _, u := range unpaid {
 			b.Period.From, b.Period.To = min(b.Period.From, u.date), max(b.Period.To, u.date)
@@ -322,17 +334,26 @@ func PreparePayout(ctx context.Context, db *sql.DB, slug string, now time.Time) 
 
 	today := ts.Date(now)
 	f := &flagger{b: &b}
+	pt := prepTerms{slug: slug, tabs: tabs, termsFrom: termsFrom, hub: hubTerms}
 	if b.AmountMicros > 0 {
-		pt := prepTerms{slug: slug, tabs: tabs, termsFrom: termsFrom, hub: hubTerms}
-		b.Lines = prepareLines(unpaid, cells, pt, b.AmountMicros, b.AccrualFrom, memos, f)
+		b.Lines = prepareLines(unpaid, clawbacks, cells, pt, b.AmountMicros, b.AccrualFrom, memos, f)
 		b.Blocks = prepareBlocks(b.Lines, today)
 		b.Message = prepareMessage(b.Lines, b.AmountMicros)
 		b.Suggestion = suggest(b.AmountMicros)
 		unfinished(b.Lines, card, now, f)
 	} else {
-		b.Nothing = "долга нет: платить нечего"
-		if b.AmountMicros < 0 {
-			b.Nothing = fmt.Sprintf("выплачено вперёд %s: платить нечего, аванс закроют следующие дни", money.Micros(-b.AmountMicros).Cents())
+		if len(clawbacks) > 0 {
+			b.Lines = prepareLines(unpaid, clawbacks, cells, pt, b.AmountMicros, b.AccrualFrom, memos, f)
+			if b.AmountMicros < 0 {
+				b.Nothing = fmt.Sprintf("после вычетов чарджбэков минус %s: платить нечего, перенесётся на следующие смены", money.Micros(-b.AmountMicros).Cents())
+			} else {
+				b.Nothing = "долга нет (закрыто вычетами чарджбэков): платить нечего"
+			}
+		} else {
+			b.Nothing = "долга нет: платить нечего"
+			if b.AmountMicros < 0 {
+				b.Nothing = fmt.Sprintf("выплачено вперёд %s: платить нечего, аванс закроют следующие дни", money.Micros(-b.AmountMicros).Cents())
+			}
 		}
 	}
 	if b.Checks.Stale {
@@ -407,6 +428,13 @@ func toPayFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, f *flagge
 		}
 		what = "долг с днями с " + ddmm(after) + " по таблице"
 	}
+	openNet, err := openClawbackNetOf(ctx, q, b.Slug)
+	if err != nil {
+		return err
+	}
+	if openNet != 0 {
+		governed -= openNet
+	}
 	diff := governed - *b.ToPayMicros
 	switch {
 	case diff > int64(tolerance) || diff < -int64(tolerance):
@@ -415,6 +443,9 @@ func toPayFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, f *flagge
 	case diff >= 10_000 || diff <= -10_000:
 		f.add("to_pay", false, "%s %s, «К выплате» вкладок %s: разница %s в пределах округления таблиц", what, money.Micros(governed).Cents(),
 			money.Micros(*b.ToPayMicros).Cents(), signedCents(diff))
+	}
+	if openNet != 0 {
+		f.add("clawbacks_sheet", false, "открытые вычеты/возвраты чарджбэков (%s) учтены в сумме к выплате и не отражаются в Google-таблице", signedCents(openNet))
 	}
 	if len(differ) > 0 {
 		parts := make([]string, len(differ))
@@ -631,13 +662,146 @@ type memo struct {
 	used   bool
 }
 
+type prepClawback struct {
+	kind       string // deduct, restore
+	reportDate string
+	tabModel   string
+	fanName    string
+	baseMicros int64
+	rate       float64
+	unpaid     int64
+}
+
+func prepareClawbacks(ctx context.Context, q ledger.Querier, slug string) ([]prepClawback, error) {
+	rows, err := q.QueryContext(ctx, `SELECT pc.kind, pc.report_date, pc.tab_model,
+		COALESCE(hc.fan_name, ''), COALESCE(hc.applied_base_micros, 0), COALESCE(hc.rate, 0), pc.unpaid
+		FROM payable_clawbacks pc
+		LEFT JOIN hub_clawbacks hc ON hc.id = pc.clawback_id
+		WHERE pc.person = ? AND pc.unpaid <> 0
+		ORDER BY pc.kind, pc.tab_model, pc.report_date, pc.entry_id`, slug)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []prepClawback
+	for rows.Next() {
+		var c prepClawback
+		if err := rows.Scan(&c.kind, &c.reportDate, &c.tabModel, &c.fanName, &c.baseMicros, &c.rate, &c.unpaid); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func formatFanCounts(fans []string) string {
+	counts := map[string]int{}
+	var order []string
+	for _, fn := range fans {
+		fn = strings.TrimSpace(fn)
+		if fn == "" {
+			continue
+		}
+		if _, ok := counts[fn]; !ok {
+			order = append(order, fn)
+		}
+		counts[fn]++
+	}
+	if len(order) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(order))
+	for _, fn := range order {
+		if counts[fn] > 1 {
+			parts = append(parts, fmt.Sprintf("%s ×%d", fn, counts[fn]))
+		} else {
+			parts = append(parts, fn)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func clawbackPrepareLines(items []prepClawback) []*PrepareLine {
+	if len(items) == 0 {
+		return nil
+	}
+	type grpKey struct {
+		kind, model, reportDate string
+	}
+	type grp struct {
+		key       grpKey
+		fans      []string
+		baseSum   int64
+		paySum    int64
+		rate      float64
+		mixedRate bool
+		hasRate   bool
+	}
+	groups := map[grpKey]*grp{}
+	var order []grpKey
+	for _, it := range items {
+		k := grpKey{kind: it.kind, model: it.tabModel, reportDate: it.reportDate}
+		g := groups[k]
+		if g == nil {
+			g = &grp{key: k}
+			groups[k] = g
+			order = append(order, k)
+		}
+		if it.fanName != "" {
+			g.fans = append(g.fans, it.fanName)
+		}
+		g.baseSum += it.baseMicros
+		g.paySum += it.unpaid
+		if it.rate > 0 {
+			if !g.hasRate {
+				g.rate, g.hasRate = it.rate, true
+			} else if math.Abs(g.rate-it.rate) > 1e-9 {
+				g.mixedRate = true
+			}
+		}
+	}
+	var out []*PrepareLine
+	for _, k := range order {
+		g := groups[k]
+		fanStr := formatFanCounts(g.fans)
+		l := &PrepareLine{
+			From:      k.reportDate,
+			To:        k.reportDate,
+			PayMicros: g.paySum,
+		}
+		shown := int64(money.RoundCents(money.Micros(g.paySum)))
+		if k.kind == "deduct" {
+			l.Kind = LineDeduction
+			head := fmt.Sprintf("вычет чарджбэки %s", ddmm(k.reportDate))
+			if fanStr != "" {
+				head += " (" + fanStr + ")"
+			}
+			if g.hasRate && !g.mixedRate && g.baseSum > 0 {
+				rateStr := strconv.FormatFloat(money.RoundN(g.rate*100, 6), 'f', -1, 64) + "%"
+				l.Text = fmt.Sprintf("%s: %s × %s = −%s", head, money.Micros(g.baseSum).Cents(), rateStr, amt(abs(shown)))
+			} else {
+				l.Text = fmt.Sprintf("%s: −%s", head, amt(abs(shown)))
+			}
+		} else {
+			l.Kind = LineRestore
+			if fanStr != "" {
+				l.Text = fmt.Sprintf("возврат вычета %s (%s: чарджбэк отменён): +%s", ddmm(k.reportDate), fanStr, amt(abs(shown)))
+			} else {
+				l.Text = fmt.Sprintf("возврат вычета %s (чарджбэк отменён): +%s", ddmm(k.reportDate), amt(abs(shown)))
+			}
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
 // prepareMemos reads the manual postings on the person's debt (kind other in payable_days) with their memos.
 func prepareMemos(ctx context.Context, q ledger.Querier, slug string) ([]*memo, error) {
 	rows, err := q.QueryContext(ctx, `SELECT substr(e.effective_at, 1, 10), -l.amount, e.memo
 		FROM entries e JOIN lines l ON l.entry_id = e.id
-		WHERE l.account = ? AND l.amount < 0 AND e.kind NOT IN (?, ?) AND e.reverses_id IS NULL
+		WHERE l.account = ? AND l.amount < 0 AND e.kind NOT IN (?, ?, ?, ?) AND e.reverses_id IS NULL
 		  AND NOT EXISTS (SELECT 1 FROM entries r WHERE r.reverses_id = e.id)
-		ORDER BY e.id`, "payable:"+slug, KindAccrual, KindOpening)
+		ORDER BY e.id`, "payable:"+slug, KindAccrual, KindOpening, KindClawback, KindClawbackRestore)
 	if err != nil {
 		return nil, err
 	}
@@ -658,7 +822,7 @@ func prepareMemos(ctx context.Context, q ledger.Querier, slug string) ([]*memo, 
 // manual postings and what the days do not explain. The pays add up to amount. Each line shows its own pay in cents,
 // so a formula agrees with a calculator; when these cents miss the amount in cents, a rounding line at the end shows
 // by how much.
-func prepareLines(unpaid []prepUnpaid, cells map[string]prepCells, pt prepTerms, amount int64, accrualFrom string,
+func prepareLines(unpaid []prepUnpaid, clawbacks []prepClawback, cells map[string]prepCells, pt prepTerms, amount int64, accrualFrom string,
 	memos []*memo, f *flagger) []PrepareLine {
 	type weekDay struct {
 		day      PrepareDay
@@ -766,6 +930,10 @@ func prepareLines(unpaid []prepUnpaid, cells map[string]prepCells, pt prepTerms,
 			meta[cur] = curMeta
 		}
 	}
+	for _, cl := range clawbackPrepareLines(clawbacks) {
+		total += cl.PayMicros
+		tail = append(tail, cl)
+	}
 	if total != amount {
 		tail = append(tail, &PrepareLine{Kind: LineUnsplit, PayMicros: amount - total})
 		f.add("fifo", true, "дни долга (payable_days) дают %s, а долг %s: свод не пересобран после проводки — ledger payroll rebuild",
@@ -789,7 +957,7 @@ func prepareLines(unpaid []prepUnpaid, cells map[string]prepCells, pt prepTerms,
 		lines = append(lines, list...)
 	}
 	sort.SliceStable(tail, func(i, j int) bool {
-		rank := map[string]int{LineOpening: 0, LineOther: 1, LineUnsplit: 2}
+		rank := map[string]int{LineOpening: 0, LineOther: 1, LineDeduction: 2, LineRestore: 3, LineUnsplit: 4}
 		if rank[tail[i].Kind] != rank[tail[j].Kind] {
 			return rank[tail[i].Kind] < rank[tail[j].Kind]
 		}
@@ -972,7 +1140,7 @@ func prepareMessage(lines []PrepareLine, amount int64) string {
 		switch l.Kind {
 		case LineOpening:
 			opening = l.To
-		case LineUnsplit, LineRounding: // no days
+		case LineUnsplit, LineRounding, LineDeduction, LineRestore: // no shift days
 		default:
 			if from == "" || l.From < from {
 				from = l.From
@@ -1001,7 +1169,12 @@ func prepareMessage(lines []PrepareLine, amount int64) string {
 				b.WriteString("\n")
 			}
 		}
-		b.WriteString(strings.ToLower(l.Text) + "\n")
+		if l.Kind == LineDeduction || l.Kind == LineRestore {
+			// Preserve fan names' original case; the Russian prefix is already lowercase.
+			b.WriteString(l.Text + "\n")
+		} else {
+			b.WriteString(strings.ToLower(l.Text) + "\n")
+		}
 	}
 	if !tail && groups != 1 {
 		b.WriteString("\n")

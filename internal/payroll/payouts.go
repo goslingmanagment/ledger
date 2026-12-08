@@ -107,7 +107,8 @@ type PayoutPerson struct {
 	// sheet has not got yet, so not in the debt.
 	Unentered PayoutUnentered `json:"unentered"`
 	// PendingChanges are the changes of the person's paid days that wait for the owner's decision (under the reports).
-	PendingChanges []PendingOut `json:"pendingChanges"`
+	PendingChanges       []PendingOut `json:"pendingChanges"`
+	OpenDeductionsMicros int64        `json:"openDeductionsMicros,omitempty"`
 }
 
 // PendingOut is a pending change as the payouts show it.
@@ -247,6 +248,15 @@ func ReadPayouts(ctx context.Context, db *sql.DB, from, to string, now time.Time
 	}
 	if err := payoutUnpaid(ctx, tx, byID); err != nil {
 		return ans, err
+	}
+	openClawbacks, err := openClawbackNetByPerson(ctx, tx)
+	if err != nil {
+		return ans, err
+	}
+	for slug, sum := range openClawbacks {
+		if p := byID[slug]; p != nil {
+			p.OpenDeductionsMicros = sum
+		}
 	}
 	for _, c := range pending {
 		if p := byID[c.Person]; p != nil {

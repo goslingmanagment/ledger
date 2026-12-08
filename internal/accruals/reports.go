@@ -51,6 +51,12 @@ func init() {
 		return nil
 	}
 	hub.AfterPots = reports.AfterChange
+	hub.AfterClawbacks = func(ctx context.Context, store *db.Store, now time.Time) error {
+		if _, err := payroll.Rebuild(ctx, store, now); err != nil {
+			return fmt.Errorf("долги после вычетов чарджбэков: %w", err)
+		}
+		return nil
+	}
 }
 
 // ReportsReport says what a rebuild of report_accruals did.

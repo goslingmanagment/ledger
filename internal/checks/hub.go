@@ -45,6 +45,7 @@ var Keys = map[string]string{
 	hubReportsCheck:                "hub_reports",
 	hubHomesCheck:                  "hub_homes",
 	hubPotsCheck:                   "hub_pots",
+	hubClawbacksCheck:              "hub_chargebacks",
 	hubDecisionsCheck:              "hub_decisions",
 	"изменения за выплаченные дни ждут решения": "pending_changes",
 	weekColumnsCheck: "week_columns",
@@ -217,4 +218,32 @@ func HubHomes(ctx context.Context, e Env) Result {
 		return fail(hubHomesCheck, "warn", problem, st)
 	}
 	return pass(hubHomesCheck, "дома продаж прочитаны "+st.LastOK)
+}
+
+const hubClawbacksCheck = "вычеты чарджбэков хаба доходят"
+
+func HubClawbacks(ctx context.Context, e Env) Result {
+	st, err := hub.ReadClawbacksStatus(ctx, e.Q)
+	if err != nil {
+		return fail(hubClawbacksCheck, "warn", err.Error(), nil)
+	}
+	if !st.Active() {
+		return pass(hubClawbacksCheck, "вычеты чарджбэков в хабе ещё не включены")
+	}
+	if prob := st.Problem(e.Now); prob != "" {
+		return fail(hubClawbacksCheck, "warn", prob, st)
+	}
+	cutoff := ts.Format(e.Now.Add(-15 * time.Minute))
+	var stuck int
+	var sample string
+	err = e.Q.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(person || ' #' || reversal_id || ' (' || problem || ')'), '')
+		FROM hub_clawbacks
+		WHERE target = 'person' AND state = 'active' AND problem NOT IN ('', 'change_dismissed') AND updated_at < ?`, cutoff).Scan(&stuck, &sample)
+	if err != nil {
+		return fail(hubClawbacksCheck, "warn", err.Error(), nil)
+	}
+	if stuck > 0 {
+		return fail(hubClawbacksCheck, "warn", fmt.Sprintf("вычеты чарджбэков не проводятся дольше 15 минут (%d): %s", stuck, sample), st)
+	}
+	return pass(hubClawbacksCheck, "снимок вычетов прочитан "+st.LastOK)
 }

@@ -265,6 +265,32 @@ func BuildCard(cv *Cover, month string, tabs []Tab) (*Card, error) {
 		if err != nil {
 			return nil, err
 		}
+		if cs, ok := cv.Src.(ClawbackSource); ok {
+			cb, err := cs.ClawbackExpenses(month, ts.Date(asOf))
+			if err != nil {
+				return nil, err
+			}
+			if len(cb) > 0 {
+				models := make([]string, 0, len(cb))
+				for m := range cb {
+					models = append(models, m)
+				}
+				sort.Strings(models)
+				var total float64
+				for _, m := range models {
+					card.Exp.Chat.Add(m, cb[m])
+					total += cb[m]
+				}
+				if total != 0 {
+					sign := "+"
+					if total < 0 {
+						sign = "−"
+						total = -total
+					}
+					card.Exp.Notes = append(card.Exp.Notes, fmt.Sprintf("вычеты чарджбэков: %s%.2f", sign, total))
+				}
+			}
+		}
 	}
 	return card, nil
 }

@@ -34,21 +34,22 @@ func init() {
 
 // Payable is a row of v_payables.
 type Payable struct {
-	Person           string   `json:"person"`
-	Name             string   `json:"name"`
-	BalanceMicros    int64    `json:"balance_micros"`
-	Balance          float64  `json:"balance"`
-	ToPay            *float64 `json:"to_pay"`
-	Difference       *float64 `json:"difference"`
-	OldestUnpaid     string   `json:"oldest_unpaid,omitempty"`
-	UnpaidDays       string   `json:"unpaid_days,omitempty"`
-	UnenteredDays    int      `json:"unentered_days"`
-	UnenteredNet     float64  `json:"unentered_net"`
-	UnenteredShare   float64  `json:"unentered_share"`
-	UnenteredUnknown int      `json:"unentered_unknown"`
-	Tabs             int      `json:"tabs"`
-	TabsStatus       string   `json:"tabs_status,omitempty"`
-	FetchedAt        string   `json:"fetched_at,omitempty"`
+	Person               string   `json:"person"`
+	Name                 string   `json:"name"`
+	BalanceMicros        int64    `json:"balance_micros"`
+	Balance              float64  `json:"balance"`
+	ToPay                *float64 `json:"to_pay"`
+	Difference           *float64 `json:"difference"`
+	OldestUnpaid         string   `json:"oldest_unpaid,omitempty"`
+	UnpaidDays           string   `json:"unpaid_days,omitempty"`
+	UnenteredDays        int      `json:"unentered_days"`
+	UnenteredNet         float64  `json:"unentered_net"`
+	UnenteredShare       float64  `json:"unentered_share"`
+	UnenteredUnknown     int      `json:"unentered_unknown"`
+	Tabs                 int      `json:"tabs"`
+	TabsStatus           string   `json:"tabs_status,omitempty"`
+	FetchedAt            string   `json:"fetched_at,omitempty"`
+	OpenDeductionsMicros int64    `json:"open_deductions_micros,omitempty"`
 }
 
 // Answer is the reply of GET /v1/payables.
@@ -89,7 +90,17 @@ func Payables(ctx context.Context, q ledger.Querier, person string) ([]Payable, 
 		}
 		out = append(out, p)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	openClawbacks, err := openClawbackNetByPerson(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].OpenDeductionsMicros = openClawbacks[out[i].Person]
+	}
+	return out, nil
 }
 
 // tolerance is how far a debt may stand from «К выплате» (the sheets round): $1.
@@ -184,6 +195,10 @@ func Check(ctx context.Context, q ledger.Querier) (CheckReport, error) {
 	if rep.Pending, err = OpenChanges(ctx, q, ""); err != nil {
 		return rep, err
 	}
+	openClawbacks, err := openClawbackNetByPerson(ctx, q)
+	if err != nil {
+		return rep, err
+	}
 	for _, p := range list {
 		if _, isPerson := people[p.Person]; !isPerson && p.Tabs == 0 {
 			continue // a model's share of a deal: no tab to compare with
@@ -192,7 +207,7 @@ func Check(ctx context.Context, q ledger.Querier) (CheckReport, error) {
 		if p.ToPay != nil {
 			c.ToPay = *p.ToPay
 		}
-		c.Diff = c.Payable - money.FromFloat(c.ToPay)
+		c.Diff = c.Payable - money.FromFloat(c.ToPay) - money.Micros(openClawbacks[p.Person])
 		if m := mir[p.Person]; m != nil {
 			c.Facts, c.Sheet = m.total()
 			c.Diff += c.Sheet - c.Facts

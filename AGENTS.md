@@ -197,6 +197,18 @@
   `ledger payout prepare <код>`. На полностью и частично выплаченных днях изменение доли решает владелец.
   При откате остановить новые раздачи в Workboard и дочитать ленту. До первой раздачи доступно
   `ledger payroll pots-hub-from --off`, после проведения нужны сверка и компенсации.
+- Вычеты чарджбэков и возвратов из ЗП: джоб `hub-clawbacks` раз в минуту читает полный снимок решений владельца
+  `GET /api/v1/agent/reversal-deductions` (право `read:money`, `ETag`, статус и `pending` без имён фанов в `cursors`
+  `hub:clawbacks:status`; вручную — `ledger hub clawbacks-sync`, по запросу хаба/CLI — `POST /v1/hub/clawbacks/sync`,
+  `ledger payout prepare --sync <код>`). До выкатки снимка в хабе 404 — состояние `absent` без блокеров.
+  `reconcileClawbacks` в `payroll.Rebuild` считает вычет строго по фактически проведённой версии отчёта
+  (`v_booked_report_days.hub_reports` → `hub_shift_report_lines`) и ставке того дня без фикса смены, для ушедших
+  (`people.status = 'departed'` или `hub_people.state = 'left'`) ограничивает вычет накопительным остатком долга
+  (`>= 0`), и проводит отдельной проводкой `clawback:payroll` (или `clawback:restore` при отмене после выплаты)
+  с `tab_model` в `lines.memo` расхода. Открытые вычеты/возвраты лежат в производной `payable_clawbacks`
+  (не меняя `payable_days` и `v_payables`), учитываются в `toPayFlags`, `payables.Check`, `GET /v1/payouts/person`
+  (`deductions` без ставок и базы), `GET /v1/payouts/clawback-quote`, карточке месяца (`month/card.go`), проверке
+  `hub_chargebacks` и стирании фана (`erasure.go`).
 - До D и при пустой дате общак объявляет и меняет только владелец — `ledger pot declare <файл|-|JSON>` (право decide или рядом с базой; тот же slug —
   правка); покупки пишет агент (`reports`) или владелец: `ledger pot add-sale <код> --tx <ref>` (страница, фан, нетто и время — из
   `hub_sales`, иначе `--page --net --at`) или `--from-line <отчёт>:<n>`, `ledger pot remove-sale <id> --note` (строка остаётся);
