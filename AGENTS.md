@@ -208,7 +208,9 @@
   с `tab_model` в `lines.memo` расхода. Открытые вычеты/возвраты лежат в производной `payable_clawbacks`
   (не меняя `payable_days` и `v_payables`), учитываются в `toPayFlags`, `payables.Check`, `GET /v1/payouts/person`
   (`deductions` без ставок и базы), `GET /v1/payouts/clawback-quote`, карточке месяца (`month/card.go`), проверке
-  `hub_chargebacks` и стирании фана (`erasure.go`).
+  `hub_chargebacks` и стирании фана (`erasure.go`). `chargebacks.rev` в `payout prepare` (по нему хаб открывает
+  копирование) — проведённый в долгах, `min(rev, appliedRev)`; пока `appliedRev < rev` (пересборка после снимка не
+  прошла), `hub_chargebacks` блокирует выплату.
 - До D и при пустой дате общак объявляет и меняет только владелец — `ledger pot declare <файл|-|JSON>` (право decide или рядом с базой; тот же slug —
   правка); покупки пишет агент (`reports`) или владелец: `ledger pot add-sale <код> --tx <ref>` (страница, фан, нетто и время — из
   `hub_sales`, иначе `--page --net --at`) или `--from-line <отчёт>:<n>`, `ledger pot remove-sale <id> --note` (строка остаётся);

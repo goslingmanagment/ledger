@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -153,5 +155,75 @@ func TestSyncClawbacksLifecycle(t *testing.T) {
 	st, err = SyncClawbacks(ctx, store, c, now.Add(5*time.Minute))
 	if err == nil || st.State != "error" || st.Problem(now.Add(5*time.Minute)) == "" {
 		t.Fatalf("expected error on 404 after ok, got st=%+v err=%v", st, err)
+	}
+}
+
+// A snapshot whose rebuild failed stays a problem (appliedRev behind rev) until a later sync applies it.
+func TestClawbacksProblemWhileRebuildLags(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.FixedZone("MSK", 3*3600))
+
+	etag := `"rev-1"`
+	payload := ClawbacksSnapshot{Rev: 1, HeldPages: []string{}, Deductions: []ReversalDeduction{}, Pending: []ReversalDeductionPending{},
+		ServerNow: "2026-12-08T09:00:00Z"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", etag)
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(payload)
+	}))
+	defer srv.Close()
+	c := NewClient(Config{BaseURL: srv.URL, Key: "k"}, nil)
+	c.Sleep = func(context.Context, time.Duration) error { return nil }
+
+	var failRebuild bool
+	prevAfter := AfterClawbacks
+	AfterClawbacks = func(ctx context.Context, s *db.Store, at time.Time) error {
+		if failRebuild {
+			return errors.New("rebuild failed")
+		}
+		st, err := ReadClawbacksStatus(ctx, s.RO)
+		if err != nil {
+			return err
+		}
+		st.AppliedRev = st.Rev
+		return writeTx(ctx, s, func(tx *sql.Tx) error { return WriteClawbacksStatus(ctx, tx, st, at) })
+	}
+	t.Cleanup(func() { AfterClawbacks = prevAfter })
+
+	if st, err := SyncClawbacks(ctx, store, c, now); err != nil || st.AppliedRev != 1 || st.Problem(now) != "" {
+		t.Fatalf("first sync: %+v err=%v", st, err)
+	}
+
+	// Rev 2 arrives, the rebuild fails: the mirror has rev 2, the books rev 1.
+	etag = `"rev-2"`
+	payload.Rev = 2
+	failRebuild = true
+	if _, err := SyncClawbacks(ctx, store, c, now.Add(time.Minute)); err == nil {
+		t.Fatal("a failed rebuild must fail the sync")
+	}
+	st, err := ReadClawbacksStatus(ctx, store.RO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Rev != 2 || st.AppliedRev != 1 {
+		t.Fatalf("after failed rebuild: %+v", st)
+	}
+	if prob := st.Problem(now.Add(time.Minute)); !strings.Contains(prob, "rev 1 из 2") {
+		t.Fatalf("problem while the books lag = %q", prob)
+	}
+
+	// The next tick gets 304 and retries the rebuild: once it succeeds, no problem.
+	failRebuild = false
+	st, err = SyncClawbacks(ctx, store, c, now.Add(2*time.Minute))
+	if err != nil || st.AppliedRev != 2 {
+		t.Fatalf("retry: %+v err=%v", st, err)
+	}
+	if prob := st.Problem(now.Add(2 * time.Minute)); prob != "" {
+		t.Fatalf("problem after the rebuild caught up: %q", prob)
 	}
 }

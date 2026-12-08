@@ -99,3 +99,42 @@ func TestDBSourceClawbackExpensesIncludesReversalsAndRestores(t *testing.T) {
 		t.Fatalf("dec 9 clawback expenses = %+v (want Alpha=-65, Beta=0)", gotDec9)
 	}
 }
+
+// withClawbacks is the golden source with a chargeback deduction booked on Alfa's chatters this month.
+type withClawbacks struct{ fakeSource }
+
+func (withClawbacks) ClawbackExpenses(month, asDate string) (map[string]float64, error) {
+	return map[string]float64{"Alfa": -106}, nil
+}
+
+// A deduction lowers the chatters' expense line and the total alike: the decision figure grows by it, and the card
+// still adds up (Total = Chat + extras + Cats).
+func TestCardClawbackLowersTotalAndRaisesDecision(t *testing.T) {
+	g, rows := loadGolden(t)
+	build := func(src Source) *Card {
+		t.Helper()
+		cv, err := BuildCover(goldenConfig(g), src, rows, parseT(g.AsOf))
+		if err != nil {
+			t.Fatal(err)
+		}
+		card, err := BuildCard(cv, "2026-09", g.Tabs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return card
+	}
+	plain, with := build(fakeSource{g}), build(withClawbacks{fakeSource{g}})
+	if d := plain.Exp.Total - with.Exp.Total; math.Abs(d-106) > 1e-6 {
+		t.Fatalf("Exp.Total %v → %v: want 106 less", plain.Exp.Total, with.Exp.Total)
+	}
+	if d := *with.Totals().Decision - *plain.Totals().Decision; math.Abs(d-106) > 1e-6 {
+		t.Fatalf("decision %v → %v: want 106 more", *plain.Totals().Decision, *with.Totals().Decision)
+	}
+	var extras float64
+	for _, x := range with.Exp.Extra {
+		extras += x.Amount
+	}
+	if sum := with.Exp.Chat.Sum() + extras + with.Exp.Cats.Sum(); math.Abs(sum-with.Exp.Total) > 0.01 {
+		t.Fatalf("Chat + extras + Cats = %v, Total %v", sum, with.Exp.Total)
+	}
+}

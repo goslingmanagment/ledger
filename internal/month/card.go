@@ -279,6 +279,8 @@ func BuildCard(cv *Cover, month string, tabs []Tab) (*Card, error) {
 				var total float64
 				for _, m := range models {
 					card.Exp.Chat.Add(m, cb[m])
+					// Total stays Chat + extras + Cats: the decision figure and a closed snapshot see the deduction too.
+					card.Exp.Total += cb[m]
 					total += cb[m]
 				}
 				if total != 0 {

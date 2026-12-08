@@ -192,6 +192,14 @@ func hasCurrentHubReportSale(ctx context.Context, q ledger.Querier, person strin
 	return n > 0, err
 }
 
+// hasCleanCurrentHubReport says whether the mirror holds a current, stored (problem-free) Hub report of the person's day.
+func hasCleanCurrentHubReport(ctx context.Context, q ledger.Querier, person, reportDate string) (bool, error) {
+	var n int
+	err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM hub_shift_reports
+		WHERE person = ? AND report_date = ? AND current = 1 AND problem IS NULL`, person, reportDate).Scan(&n)
+	return n > 0, err
+}
+
 func latestPendingChangeState(ctx context.Context, q ledger.Querier, person, tabModel, day string) (string, error) {
 	var state string
 	err := q.QueryRowContext(ctx, `SELECT state FROM payroll_pending_changes
@@ -407,6 +415,18 @@ func reconcileClawbacks(ctx context.Context, tx *sql.Tx, now time.Time, rep *Rep
 							problem = "not_booked_yet"
 							skipPost = true
 						}
+					} else {
+						// Neither booked nor in the mirror's current version: either the version with the sale has not
+						// arrived (held by Hub, stored with a problem, not read yet) and the deduction waits, or a clean
+						// current report of that day really left the sale out and nothing is deducted.
+						clean, err := hasCleanCurrentHubReport(ctx, tx, x.person, x.reportDate)
+						if err != nil {
+							return err
+						}
+						if !clean {
+							problem = "not_booked_yet"
+							skipPost = true
+						}
 					}
 				} else {
 					rawWant, appliedBase, tabModel, rate = priceClawback(x.baseMills, slices)
@@ -494,6 +514,12 @@ func reconcileClawbacks(ctx context.Context, tx *sql.Tx, now time.Time, rep *Rep
 					}
 					rep.Accruals++
 				}
+			}
+			// A restore gives a departed person's balance back, posted now or still unsettled from an earlier pass
+			// (balanceWithoutLoose leaves loose postings out): a later row (Hub re-deciding a base cancels the old row
+			// and inserts a new one) may deduct from it again, in this pass and in every next one.
+			if isDeparted && want < kept {
+				avail += kept - want
 			}
 
 			if _, err := tx.ExecContext(ctx, `UPDATE hub_clawbacks
@@ -710,25 +736,27 @@ func QuoteClawbacks(ctx context.Context, db *sql.DB, reqs []ClawbackQuoteRequest
 	return ans, tx.Commit()
 }
 
+// bookedDayPaidState says whether the person's booked day is paid in full (less than paidUnder left) and by which
+// payout documents.
 func bookedDayPaidState(ctx context.Context, q ledger.Querier, person, tabModel, day string) (bool, []int, error) {
-	rows, err := q.QueryContext(ctx, `SELECT paid, paid_by FROM payable_days
+	rows, err := q.QueryContext(ctx, `SELECT paid, unpaid, paid_by FROM payable_days
 		WHERE person = ? AND kind = 'day' AND lower(model) = lower(?) AND date = ?`, person, tabModel, day)
 	if err != nil {
 		return false, nil, err
 	}
 	defer rows.Close()
-	paid := false
+	var anyPaid bool
+	var unpaidSum int64
 	seen := map[int]bool{}
 	docs := []int{}
 	for rows.Next() {
-		var p int64
+		var p, u int64
 		var by string
-		if err := rows.Scan(&p, &by); err != nil {
+		if err := rows.Scan(&p, &u, &by); err != nil {
 			return false, nil, err
 		}
-		if p > 0 {
-			paid = true
-		}
+		anyPaid = anyPaid || p > 0
+		unpaidSum += u
 		var nums []int
 		if json.Unmarshal([]byte(by), &nums) == nil {
 			for _, n := range nums {
@@ -740,5 +768,5 @@ func bookedDayPaidState(ctx context.Context, q ledger.Querier, person, tabModel,
 		}
 	}
 	sort.Ints(docs)
-	return paid, docs, rows.Err()
+	return anyPaid && unpaidSum < int64(paidUnder), docs, rows.Err()
 }
