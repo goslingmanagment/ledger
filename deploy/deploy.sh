@@ -2,8 +2,8 @@
 # Обновление работающей установки на VPS (первая установка — bootstrap.sh). Обычно его вызывает release.sh:
 #   cd /opt/ledger && set -a && . /etc/ledger/ledger.env && set +a && bash deploy/deploy.sh [--plan] --image REF COMMIT
 # Порядок: проверка метки образа → снимок релиза → стоп app → синхронизация реплики → копия базы →
-# миграции новым образом → старт → /health с новой сборкой. Сбой до здорового /health возвращает прежний
-# релиз; если миграции уже прошли — с базой из копии (данные сборщиков после копии собираются заново).
+# миграции новым образом → старт → /health с новой сборкой → ротация копий. Сбой до здорового /health
+# возвращает прежний релиз; если миграции уже прошли — с базой из копии (данные сборщиков после копии собираются заново).
 set -Eeuo pipefail
 umask 077
 image='' plan=false build_here=false target_ref=''
@@ -111,4 +111,6 @@ phase=serving
 confirmed_sync >/dev/null
 trap - ERR
 prune_superseded_images "ledger:$target" "$previous_image" || true
+# Релиз уже работает: сбой ротации копий только предупреждает.
+prune_backups "$backup_path" >&2 || printf 'Backup rotation failed; the release stands, check /data/backups.\n' >&2
 dc exec -T app ledger probe --print

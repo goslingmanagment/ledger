@@ -141,6 +141,22 @@ prune_superseded_images() {
   done < <(docker images --format '{{.Repository}}:{{.Tag}}' ledger 2>/dev/null)
   printf 'Image prune: removed %s superseded ledger image tag(s).\n' "$removed" >&2
 }
+# replica_drill_running: идёт ли replica-drill.sh на хосте или его restore/verify в контейнере. Нет pgrep — «идёт».
+# Скобки в шаблоне не дают ему найти командную строку, где написан сам шаблон.
+replica_drill_running() {
+  local code=0
+  command -v pgrep >/dev/null || return 0
+  pgrep -f '[r]eplica-drill(\.sh|-[0-9])' >/dev/null 2>&1 || code=$?
+  [[ $code != 1 ]]
+}
+# prune_backups KEEP...: ротация /data/backups тома (deploy/prune-backups.sh в контейнере app). Кроме KEEP
+# остаётся копия из last-backup.json; остатки учений убираются, только когда учение не идёт. Итог — JSON.
+prune_backups() {
+  local drills=keep-drills last=''
+  replica_drill_running || drills=drop-drills
+  last=$(jq -r '.backup | strings' "$(runtime_directory)/last-backup.json" 2>/dev/null) || last=''
+  dc exec -T app sh -s -- /data/backups "$drills" "$@" "$last" < "$repo/deploy/prune-backups.sh"
+}
 # install_backup BACKUP: подменить /data/ledger.db копией; прежняя база и состояние Litestream уходят в
 # /data/quarantine/<UTC>/ (ничего не удаляется). Только при остановленных app и litestream.
 install_backup() {
