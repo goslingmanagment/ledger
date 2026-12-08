@@ -251,10 +251,17 @@ type Source interface {
 	BybitIncomes(date string) (amounts []float64, ok bool)
 }
 
+// ClawbackSource is an optional Source capability supplying net chargeback clawback/restore
+// expense adjustments on expense:chatter_salary by Ledger model name (negative reduces chatter expense).
+type ClawbackSource interface {
+	ClawbackExpenses(month, asDate string) (map[string]float64, error)
+}
+
 // DBSource is the production Source.
 type DBSource struct {
-	Ctx context.Context
-	Q   ledger.Querier
+	Ctx      context.Context
+	Q        ledger.Querier
+	DocsAsOf string
 }
 
 func (s DBSource) Rows(page string, from, to time.Time) (hub.Checked, error) {
@@ -270,6 +277,43 @@ func (s DBSource) Pages() ([]hub.Page, error) { return hub.GrantPages(s.Ctx, s.Q
 func (s DBSource) SummaryNet(page string, from, to time.Time) (float64, error) {
 	_, sum, err := hub.PlainSum(s.Ctx, s.Q, page, from, to)
 	return float64(sum) / 1000, err
+}
+
+// ClawbackExpenses sums active and reversed expense:chatter_salary lines of chargeback clawbacks/restores
+// posted in month through asDate (and recorded_at <= DocsAsOf when set), grouped by l.memo (Ledger tab model).
+func (s DBSource) ClawbackExpenses(month, asDate string) (map[string]float64, error) {
+	query := `SELECT COALESCE(NULLIF(l.memo, ''), 'Прочее'), SUM(l.amount)
+		FROM lines l
+		JOIN entries e ON e.id = l.entry_id
+		LEFT JOIN entries orig ON orig.id = e.reverses_id
+		WHERE l.account = 'expense:chatter_salary'
+		  AND (e.kind IN ('clawback:payroll', 'clawback:restore')
+		    OR (e.kind = 'reversal' AND orig.kind IN ('clawback:payroll', 'clawback:restore')))
+		  AND substr(e.effective_at, 1, 7) = ?
+		  AND substr(e.effective_at, 1, 10) <= ?`
+	args := []any{month, asDate}
+	if s.DocsAsOf != "" {
+		query += ` AND e.recorded_at <= ?`
+		args = append(args, s.DocsAsOf)
+	}
+	query += ` GROUP BY 1 ORDER BY 1`
+	rows, err := s.Q.QueryContext(s.Ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]float64{}
+	for rows.Next() {
+		var model string
+		var sumMicros int64
+		if err := rows.Scan(&model, &sumMicros); err != nil {
+			return nil, err
+		}
+		if sumMicros != 0 {
+			out[model] = float64(sumMicros) / 1e6
+		}
+	}
+	return out, rows.Err()
 }
 
 // BybitIncomes reads the income movements stored as events.

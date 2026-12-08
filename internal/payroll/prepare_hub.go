@@ -64,7 +64,51 @@ func hubFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, card Person
 	if err := hubPostDayAddFlags(ctx, q, b.Slug, b.ReportsFrom, hubFrom, winFrom, winTo, f); err != nil {
 		return err
 	}
+	if err := hubClawbackFlags(ctx, q, b, now, f); err != nil {
+		return err
+	}
 	return nil
+}
+
+// hubClawbackFlags surfaces pending owner chargeback decisions, applying problems, and snapshot staleness.
+// Inactive (zero blockers) while Hub has not yet served the snapshot (state new/absent).
+func hubClawbackFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, now time.Time, f *flagger) error {
+	st, err := hub.ReadClawbacksStatus(ctx, q)
+	if err != nil {
+		return err
+	}
+	if !st.Active() {
+		return nil
+	}
+	b.Chargebacks = &PrepareChargebacks{Rev: st.Rev}
+	if prob := st.Problem(now); prob != "" {
+		f.add("hub_chargebacks", true, "%s", prob)
+	}
+	for _, p := range st.Pending {
+		if p.Person != b.Slug {
+			continue
+		}
+		f.add("hub_chargeback", true, "чарджбэк #%d за %s (%s, база %s) ждёт решения владельца в хабе",
+			p.ReversalID, ddmm(p.ReportDate), p.PageLabel, money.Micros(p.CountedBaseMills*1000).Cents())
+	}
+	rows, err := q.QueryContext(ctx, `SELECT reversal_id, report_date, page_label, problem
+		FROM hub_clawbacks
+		WHERE person = ? AND target = 'person' AND state = 'active' AND problem NOT IN ('', 'change_dismissed')
+		ORDER BY report_date, id`, b.Slug)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var revID int64
+		var reportDate, pageLabel, problem string
+		if err := rows.Scan(&revID, &reportDate, &pageLabel, &problem); err != nil {
+			return err
+		}
+		f.add("hub_chargeback_applying", true, "вычет по чарджбэку #%d за %s (%s) ещё не проведён (%s)",
+			revID, ddmm(reportDate), pageLabel, problem)
+	}
+	return rows.Err()
 }
 
 // hubFlagWindow is the date window for scoped Hub checks: the payout period (extended through today so zero-amount

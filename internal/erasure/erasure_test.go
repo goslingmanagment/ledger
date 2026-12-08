@@ -259,3 +259,29 @@ func TestAShortPageOfErasuresIsNotTheEndOfTheFeed(t *testing.T) {
 		t.Fatalf("erasures applied: %q", got)
 	}
 }
+
+func TestErasureClearsHubClawbacksFanName(t *testing.T) {
+	s, ctx := book(t)
+	if _, err := s.RW.ExecContext(ctx, `INSERT INTO hub_clawbacks(id, reversal_id, reversal_kind, platform, transaction_id, page_label, model_slug,
+		target, person, report_date, base_mills, counted_base_mills, state, fan_name, decided_at, updated_at)
+		VALUES (1, 10, 'chargeback', 'fansly', 1001, 'page-a', 'm', 'person', 'anna', '2026-11-10', 20000, 20000, 'active', 'SecretFan', '2026-11-12T09:00:00Z', '2026-11-12T09:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.RW.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, _, err := Apply(ctx, tx, hub.Erasure{ID: 55, Platform: "fansly", FanRef: "777", ErasedAt: "2026-11-13T10:00:00Z"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if res["hub_clawbacks"] != 1 {
+		t.Fatalf("expected 1 hub_clawbacks row cleared, got %+v", res)
+	}
+	if got := rows(t, s, `SELECT fan_name FROM hub_clawbacks WHERE id = 1`); got != "" {
+		t.Fatalf("expected empty fan_name after erasure, got %q", got)
+	}
+}

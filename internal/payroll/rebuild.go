@@ -139,6 +139,9 @@ func Rebuild(ctx context.Context, store *db.Store, now time.Time) (Report, error
 			return rep, err
 		}
 	}
+	if err := reconcileClawbacks(ctx, tx, now, &rep); err != nil {
+		return rep, err
+	}
 	if err := rebuildFIFO(ctx, tx); err != nil {
 		return rep, err
 	}
@@ -627,15 +630,53 @@ type debt struct {
 	kind, date, model, name string
 	source                  string // of a day: sheet, facts or reports
 	entry                   int64
+	recordedAt              string
 	amount, paid            money.Micros
 	paidBy                  []int
+	// Restore fields (when isRestore is true, written to payable_clawbacks instead of payable_days).
+	isRestore  bool
+	clawbackID int64
+	eventID    int64
+	reportDate string
 }
 
 type payment struct {
-	date   string
-	num    int
-	entry  int64
-	amount money.Micros
+	date       string
+	num        int
+	entry      int64
+	recordedAt string
+	isClearing bool
+	amount     money.Micros
+}
+
+type clawbackFIFO struct {
+	entry      int64
+	clawbackID int64
+	eventID    int64
+	date       string
+	reportDate string
+	tabModel   string
+	recordedAt string
+	amount     money.Micros // negative (< 0)
+	paid       money.Micros // 0 when open, == amount when settled
+	settledBy  []int
+}
+
+type fifoPersonResult struct {
+	debts               []debt
+	advance             money.Micros
+	advanceBy           []int
+	lastDate            string
+	clawbacks           []clawbackFIFO
+	restores            []debt
+	balanceWithoutLoose int64
+}
+
+type fifoComputation struct {
+	slugs               []string
+	byPerson            map[string]fifoPersonResult
+	settledEntries      map[int64]bool
+	balanceWithoutLoose map[string]int64
 }
 
 // fifo applies the payments, oldest first, to the debts, oldest first: the opening, then the days by
@@ -702,40 +743,364 @@ func fifo(debts []debt, pays []payment) ([]debt, money.Micros, []int, string) {
 	return debts, advance, advanceBy, lastDate
 }
 
-// rebuildFIFO writes payable_days from the active postings on the debts of people. Other accounts in the
-// payable group (a model's share of a deal) have no days.
-func rebuildFIFO(ctx context.Context, tx *sql.Tx) error {
-	people, err := LoadPeople(ctx, tx)
-	if err != nil {
-		return err
+// fifoWithClawbacks extends fifo for people who have at least one clawback:payroll or clawback:restore entry.
+// Clearing rows of the same date form one payout group; other debits run chronologically without absorbing clawbacks.
+// A payout group settles open clawbacks recorded strictly before the group when cash + clawbacks either covers
+// known debt (within $1) or matches a whole-day prefix of known debt (within $1, covering excluded unfinished shifts).
+func fifoWithClawbacks(debts []debt, pays []payment, clawbacks []clawbackFIFO, departed bool) fifoPersonResult {
+	rank := func(d debt) int {
+		if d.kind == "opening" {
+			return 0
+		}
+		return 1
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT e.id, e.kind, e.effective_at, COALESCE(e.source_key, ''), COALESCE(d.num, 0), l.account, l.amount
+	sort.SliceStable(debts, func(i, j int) bool {
+		a, b := debts[i], debts[j]
+		switch {
+		case rank(a) != rank(b):
+			return rank(a) < rank(b)
+		case a.date != b.date:
+			return a.date < b.date
+		case a.model != b.model:
+			return a.model < b.model
+		case a.name != b.name:
+			return a.name < b.name
+		}
+		return a.entry < b.entry
+	})
+	sort.SliceStable(clawbacks, func(i, j int) bool {
+		if clawbacks[i].recordedAt != clawbacks[j].recordedAt {
+			return clawbacks[i].recordedAt < clawbacks[j].recordedAt
+		}
+		return clawbacks[i].entry < clawbacks[j].entry
+	})
+
+	type payEvent struct {
+		date       string
+		firstRec   string
+		minNum     int
+		minEntry   int64
+		isClearing bool
+		cash       money.Micros
+		nums       []int
+	}
+	byClearDate := map[string]*payEvent{}
+	var events []payEvent
+	for _, p := range pays {
+		if p.isClearing {
+			g := byClearDate[p.date]
+			if g == nil {
+				g = &payEvent{date: p.date, firstRec: p.recordedAt, minNum: p.num, minEntry: p.entry, isClearing: true}
+				byClearDate[p.date] = g
+			}
+			g.cash += p.amount
+			if p.recordedAt < g.firstRec {
+				g.firstRec = p.recordedAt
+			}
+			if p.num > 0 && (g.minNum == 0 || p.num < g.minNum) {
+				g.minNum = p.num
+			}
+			if p.entry < g.minEntry {
+				g.minEntry = p.entry
+			}
+			if p.num > 0 {
+				g.nums = append(g.nums, p.num)
+			}
+		} else {
+			var nums []int
+			if p.num > 0 {
+				nums = []int{p.num}
+			}
+			events = append(events, payEvent{
+				date: p.date, firstRec: p.recordedAt, minNum: p.num, minEntry: p.entry, isClearing: false, cash: p.amount, nums: nums,
+			})
+		}
+	}
+	for _, g := range byClearDate {
+		sort.Ints(g.nums)
+		uniq := g.nums[:0]
+		for _, n := range g.nums {
+			if len(uniq) == 0 || uniq[len(uniq)-1] != n {
+				uniq = append(uniq, n)
+			}
+		}
+		g.nums = uniq
+		events = append(events, *g)
+	}
+	sort.SliceStable(events, func(i, j int) bool {
+		a, b := events[i], events[j]
+		switch {
+		case a.date != b.date:
+			return a.date < b.date
+		case a.firstRec != b.firstRec:
+			return a.firstRec < b.firstRec
+		case a.minNum != b.minNum:
+			return a.minNum < b.minNum
+		}
+		return a.minEntry < b.minEntry
+	})
+
+	addNums := func(list []int, nums []int) []int {
+		for _, n := range nums {
+			if n > 0 && (len(list) == 0 || list[len(list)-1] != n) {
+				list = append(list, n)
+			}
+		}
+		return list
+	}
+
+	cur := 0
+	var advance money.Micros
+	var advanceBy []int
+	lastDate := ""
+
+	applyLeft := func(left money.Micros, nums []int) {
+		for left > 0 && cur < len(debts) {
+			d := &debts[cur]
+			cover := min(left, d.amount-d.paid)
+			d.paid += cover
+			d.paidBy = addNums(d.paidBy, nums)
+			left -= cover
+			if d.paid == d.amount {
+				cur++
+			}
+		}
+		if left > 0 {
+			advance += left
+			advanceBy = addNums(advanceBy, nums)
+		}
+	}
+
+	for _, ev := range events {
+		lastDate = ev.date
+		left := ev.cash
+		if ev.isClearing {
+			var eligIdx []int
+			var eligSum money.Micros
+			maxReportDate := ""
+			for i := range clawbacks {
+				c := &clawbacks[i]
+				if c.paid != 0 || !(c.recordedAt < ev.firstRec) {
+					continue
+				}
+				eligIdx = append(eligIdx, i)
+				eligSum += -c.amount
+				if c.reportDate > maxReportDate {
+					maxReportDate = c.reportDate
+				}
+			}
+			if len(eligIdx) > 0 {
+				var totalKnown money.Micros
+				var cutDays []string
+				seenDay := map[string]bool{}
+				for i := cur; i < len(debts); i++ {
+					d := debts[i]
+					if d.recordedAt > ev.firstRec {
+						continue
+					}
+					rem := d.amount - d.paid
+					if rem <= 0 {
+						continue
+					}
+					totalKnown += rem
+					if !seenDay[d.date] {
+						seenDay[d.date] = true
+						cutDays = append(cutDays, d.date)
+					}
+				}
+				settle := ev.cash+eligSum >= totalKnown-money.Scale
+				if !settle {
+					sort.Strings(cutDays)
+					for _, cutDay := range cutDays {
+						if cutDay < maxReportDate {
+							continue
+						}
+						var pref money.Micros
+						for i := cur; i < len(debts); i++ {
+							d := debts[i]
+							if d.recordedAt <= ev.firstRec && d.date <= cutDay {
+								pref += d.amount - d.paid
+							}
+						}
+						diff := (ev.cash + eligSum) - pref
+						if diff >= -money.Scale && diff <= money.Scale {
+							settle = true
+							break
+						}
+					}
+				}
+				if settle {
+					for _, idx := range eligIdx {
+						clawbacks[idx].paid = clawbacks[idx].amount
+						clawbacks[idx].settledBy = append([]int(nil), ev.nums...)
+					}
+					left += eligSum
+				}
+			}
+		}
+		applyLeft(left, ev.nums)
+	}
+
+	// Departed people only: if balance is within $1 of zero with open clawbacks, settle them without transfer.
+	if departed {
+		var unpaidDebts, openClawbacks money.Micros
+		for _, d := range debts {
+			unpaidDebts += d.amount - d.paid
+		}
+		var openIdx []int
+		for i := range clawbacks {
+			if clawbacks[i].paid == 0 {
+				openClawbacks += clawbacks[i].amount // negative
+				openIdx = append(openIdx, i)
+			}
+		}
+		bal := unpaidDebts + openClawbacks - advance
+		if len(openIdx) > 0 && bal >= -money.Scale && bal <= money.Scale {
+			var settleSum money.Micros
+			for _, idx := range openIdx {
+				clawbacks[idx].paid = clawbacks[idx].amount
+				clawbacks[idx].settledBy = []int{}
+				settleSum += -clawbacks[idx].amount
+			}
+			applyLeft(settleSum, nil)
+		}
+	}
+
+	var regularDebts, restoreDebts []debt
+	var balNoLoose int64
+	for _, d := range debts {
+		if d.isRestore {
+			restoreDebts = append(restoreDebts, d)
+			if d.paid > 0 {
+				balNoLoose += int64(d.amount - d.paid)
+			}
+		} else {
+			regularDebts = append(regularDebts, d)
+			balNoLoose += int64(d.amount - d.paid)
+		}
+	}
+	balNoLoose -= int64(advance)
+	return fifoPersonResult{
+		debts:               regularDebts,
+		advance:             advance,
+		advanceBy:           advanceBy,
+		lastDate:            lastDate,
+		clawbacks:           clawbacks,
+		restores:            restoreDebts,
+		balanceWithoutLoose: balNoLoose,
+	}
+}
+
+func computeFIFO(ctx context.Context, q ledger.Querier) (fifoComputation, error) {
+	out := fifoComputation{
+		byPerson:            map[string]fifoPersonResult{},
+		settledEntries:      map[int64]bool{},
+		balanceWithoutLoose: map[string]int64{},
+	}
+	people, err := LoadPeople(ctx, q)
+	if err != nil {
+		return out, err
+	}
+	departed, err := loadDepartedPeople(ctx, q)
+	if err != nil {
+		return out, err
+	}
+	// Map hub_clawbacks.id → reversal_id for payable_clawbacks.event_id.
+	eventByClawback := map[int64]int64{}
+	crows, err := q.QueryContext(ctx, `SELECT id, reversal_id FROM hub_clawbacks`)
+	if err != nil {
+		return out, err
+	}
+	for crows.Next() {
+		var cid, rid int64
+		if err := crows.Scan(&cid, &rid); err != nil {
+			crows.Close()
+			return out, err
+		}
+		eventByClawback[cid] = rid
+	}
+	crows.Close()
+	if err := crows.Err(); err != nil {
+		return out, err
+	}
+
+	rows, err := q.QueryContext(ctx, `SELECT e.id, e.kind, e.effective_at, e.recorded_at, COALESCE(e.source_key, ''),
+		COALESCE(d.num, 0), COALESCE(d.recorded_at, e.recorded_at), l.account, l.amount
 		FROM lines l JOIN entries e ON e.id = l.entry_id LEFT JOIN documents d ON d.id = e.document_id
 		WHERE l.account LIKE 'payable:%' AND e.reverses_id IS NULL
 		  AND NOT EXISTS (SELECT 1 FROM entries r WHERE r.reverses_id = e.id)`)
 	if err != nil {
-		return err
+		return out, err
 	}
 	debts := map[string][]debt{}
 	pays := map[string][]payment{}
+	clawbacks := map[string][]clawbackFIFO{}
+	hasClawback := map[string]bool{}
 	for rows.Next() {
 		var id, amt int64
-		var kind, eff, key, account string
+		var kind, eff, entryRec, key, docRec, account string
 		var num int
-		if err := rows.Scan(&id, &kind, &eff, &key, &num, &account, &amt); err != nil {
+		if err := rows.Scan(&id, &kind, &eff, &entryRec, &key, &num, &docRec, &account, &amt); err != nil {
 			rows.Close()
-			return err
+			return out, err
 		}
 		slug := strings.TrimPrefix(account, "payable:")
 		if _, ok := people[slug]; !ok {
 			continue
 		}
 		date := eff[:10]
-		if amt > 0 { // a debit: a payout, or a day that took money back
-			pays[slug] = append(pays[slug], payment{date: date, num: num, entry: id, amount: money.Micros(amt)})
+		if kind == KindClawback && amt > 0 {
+			_, model, _, reportDate, cid, _, ok := parseClawbackKey(key)
+			if !ok {
+				rows.Close()
+				return out, fmt.Errorf("проводка вычета %d: непонятный source_key %q", id, key)
+			}
+			hasClawback[slug] = true
+			clawbacks[slug] = append(clawbacks[slug], clawbackFIFO{
+				entry:      id,
+				clawbackID: cid,
+				eventID:    eventByClawback[cid],
+				date:       date,
+				reportDate: reportDate,
+				tabModel:   model,
+				recordedAt: entryRec,
+				amount:     money.Micros(-amt),
+			})
 			continue
 		}
-		d := debt{kind: "other", date: date, entry: id, amount: money.Micros(-amt)}
+		if kind == KindClawbackRestore && amt < 0 {
+			_, model, _, reportDate, cid, _, ok := parseClawbackKey(key)
+			if !ok {
+				rows.Close()
+				return out, fmt.Errorf("проводка возврата %d: непонятный source_key %q", id, key)
+			}
+			hasClawback[slug] = true
+			debts[slug] = append(debts[slug], debt{
+				kind:       "other",
+				date:       date,
+				model:      model,
+				entry:      id,
+				recordedAt: entryRec,
+				amount:     money.Micros(-amt),
+				isRestore:  true,
+				clawbackID: cid,
+				eventID:    eventByClawback[cid],
+				reportDate: reportDate,
+			})
+			continue
+		}
+		if amt > 0 { // a debit: a payout, or a day that took money back
+			pays[slug] = append(pays[slug], payment{
+				date:       date,
+				num:        num,
+				entry:      id,
+				recordedAt: docRec,
+				isClearing: kind == KindClearing,
+				amount:     money.Micros(amt),
+			})
+			continue
+		}
+		d := debt{kind: "other", date: date, entry: id, recordedAt: entryRec, amount: money.Micros(-amt)}
 		switch kind {
 		case KindOpening:
 			d.kind = "opening"
@@ -750,26 +1115,71 @@ func rebuildFIFO(ctx context.Context, tx *sql.Tx) error {
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return err
+		return out, err
 	}
 	rows.Close()
+
+	seen := map[string]bool{}
+	for s := range debts {
+		seen[s] = true
+	}
+	for s := range pays {
+		seen[s] = true
+	}
+	for s := range clawbacks {
+		seen[s] = true
+	}
+	for s := range seen {
+		out.slugs = append(out.slugs, s)
+	}
+	sort.Strings(out.slugs)
+
+	for _, slug := range out.slugs {
+		if !hasClawback[slug] {
+			list, adv, advBy, lastDate := fifo(debts[slug], pays[slug])
+			var bal int64
+			for _, d := range list {
+				bal += int64(d.amount - d.paid)
+			}
+			bal -= int64(adv)
+			out.byPerson[slug] = fifoPersonResult{debts: list, advance: adv, advanceBy: advBy, lastDate: lastDate, balanceWithoutLoose: bal}
+			out.balanceWithoutLoose[slug] = bal
+			continue
+		}
+		res := fifoWithClawbacks(debts[slug], pays[slug], clawbacks[slug], departed[slug])
+		out.byPerson[slug] = res
+		out.balanceWithoutLoose[slug] = res.balanceWithoutLoose
+		for _, c := range res.clawbacks {
+			if c.paid != 0 {
+				out.settledEntries[c.entry] = true
+			}
+		}
+		for _, r := range res.restores {
+			if r.paid > 0 {
+				out.settledEntries[r.entry] = true
+			}
+		}
+	}
+	return out, nil
+}
+
+// rebuildFIFO writes payable_days and payable_clawbacks from the active postings on the debts of people.
+// Other accounts in the payable group (a model's share of a deal) have no days.
+func rebuildFIFO(ctx context.Context, tx *sql.Tx) error {
+	comp, err := computeFIFO(ctx, tx)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM payable_days`); err != nil {
 		return err
 	}
-	slugs := make([]string, 0, len(debts)+len(pays))
-	for s := range debts {
-		slugs = append(slugs, s)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM payable_clawbacks`); err != nil {
+		return err
 	}
-	for s := range pays {
-		if _, ok := debts[s]; !ok {
-			slugs = append(slugs, s)
-		}
-	}
-	sort.Strings(slugs)
-	for _, slug := range slugs {
-		list, advance, advanceBy, lastDate := fifo(debts[slug], pays[slug])
+	for _, slug := range comp.slugs {
+		res := comp.byPerson[slug]
 		seq := 0
-		insert := func(kind, date, model, name, source string, amount, paid, unpaid money.Micros, by []int) error {
+		insertDay := func(kind, date, model, name, source string, amount, paid, unpaid money.Micros, by []int) error {
 			seq++
 			if by == nil {
 				by = []int{}
@@ -778,13 +1188,32 @@ func rebuildFIFO(ctx context.Context, tx *sql.Tx) error {
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, slug, seq, kind, date, model, name, int64(amount), int64(paid), int64(unpaid), jsonText(by), source)
 			return err
 		}
-		for _, d := range list {
-			if err := insert(d.kind, d.date, d.model, d.name, d.source, d.amount, d.paid, d.amount-d.paid, d.paidBy); err != nil {
+		for _, d := range res.debts {
+			if err := insertDay(d.kind, d.date, d.model, d.name, d.source, d.amount, d.paid, d.amount-d.paid, d.paidBy); err != nil {
 				return err
 			}
 		}
-		if advance > 0 {
-			if err := insert("advance", lastDate, "", "", "", 0, advance, -advance, advanceBy); err != nil {
+		if res.advance > 0 {
+			if err := insertDay("advance", res.lastDate, "", "", "", 0, res.advance, -res.advance, res.advanceBy); err != nil {
+				return err
+			}
+		}
+		insertClawback := func(entryID, clawbackID, eventID int64, kind, date, reportDate, tabModel string, amount, paid, unpaid money.Micros, by []int) error {
+			if by == nil {
+				by = []int{}
+			}
+			_, err := tx.ExecContext(ctx, `INSERT INTO payable_clawbacks(person, entry_id, clawback_id, event_id, kind, date, report_date, tab_model, amount, paid, unpaid, settled_by)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				slug, entryID, clawbackID, eventID, kind, date, reportDate, tabModel, int64(amount), int64(paid), int64(unpaid), jsonText(by))
+			return err
+		}
+		for _, c := range res.clawbacks {
+			if err := insertClawback(c.entry, c.clawbackID, c.eventID, "deduct", c.date, c.reportDate, c.tabModel, c.amount, c.paid, c.amount-c.paid, c.settledBy); err != nil {
+				return err
+			}
+		}
+		for _, r := range res.restores {
+			if err := insertClawback(r.entry, r.clawbackID, r.eventID, "restore", r.date, r.reportDate, r.model, r.amount, r.paid, r.amount-r.paid, r.paidBy); err != nil {
 				return err
 			}
 		}

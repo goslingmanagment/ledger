@@ -1264,7 +1264,7 @@ func WeekColumns(ctx context.Context, e Env) Result {
 // tabs need no coverage and run either way.
 func Run(ctx context.Context, e Env) []Result {
 	out := []Result{Balanced(ctx, e), BybitBalance(ctx, e), Coins(ctx, e), CoinsAtCost(ctx, e), CardAnchors(ctx, e), CardCover(ctx, e), Unlinked(ctx, e), Payables(ctx, e), Copies(ctx, e), Sources(ctx, e), ReportPosts(ctx, e), SecondReports(ctx, e),
-		ShiftReports(ctx, e), HubReports(ctx, e), HubDecisions(ctx, e), HubHomes(ctx, e), HubPots(ctx, e), PayTerms(ctx, e), PendingChanges(ctx, e), WeekColumns(ctx, e),
+		ShiftReports(ctx, e), HubReports(ctx, e), HubDecisions(ctx, e), HubHomes(ctx, e), HubPots(ctx, e), HubClawbacks(ctx, e), PayTerms(ctx, e), PendingChanges(ctx, e), WeekColumns(ctx, e),
 		Rates(ctx, e)}
 	cv, tabs, _, err := month.PrepareCover(ctx, e.Q, month.Inputs{})
 	if err != nil {

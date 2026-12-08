@@ -89,6 +89,7 @@ func TestPersonPayIsTheBooksOfThatPersonOnly(t *testing.T) {
 				UnpaidMicros: m("30"), PaidBy: []int{}},
 		},
 		Adjustments: []PersonAdjustment{{Date: "2026-09-12", AmountMicros: m("7"), Memo: "премия за неделю"}},
+		Deductions:  []PersonDeduction{},
 		Payouts:     []PersonPayout{{Date: "2026-09-15", Document: 1, AmountMicros: m("90")}},
 		Checks:      PersonPayChecks{LastRebuildAt: str("2026-09-16T10:00:00+03:00")},
 	}

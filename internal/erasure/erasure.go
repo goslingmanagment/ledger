@@ -322,6 +322,10 @@ func Apply(ctx context.Context, tx *sql.Tx, e hub.Erasure, now time.Time) (map[s
 			saleArgs...); err != nil {
 			return nil, 0, err
 		}
+		if err := exec("hub_clawbacks", `UPDATE hub_clawbacks SET fan_name = '' WHERE fan_name <> '' AND CAST(transaction_id AS TEXT) IN `+saleList,
+			saleArgs...); err != nil {
+			return nil, 0, err
+		}
 	}
 	// Last, the link itself: a second pass finds no sale of the fan.
 	if len(sales) > 0 {
