@@ -141,6 +141,10 @@ prune_superseded_images() {
   done < <(docker images --format '{{.Repository}}:{{.Tag}}' ledger 2>/dev/null)
   printf 'Image prune: removed %s superseded ledger image tag(s).\n' "$removed" >&2
 }
+# replica_drill_lock_file: общий замок для replica-drill.sh и удаления replica-drill-* в prune_backups.
+replica_drill_lock_file() {
+  printf '%s/replica-drill.lock\n' "$(runtime_directory)"
+}
 # replica_drill_running: идёт ли replica-drill.sh на хосте или его restore/verify в контейнере. Нет pgrep — «идёт».
 # Скобки в шаблоне не дают ему найти командную строку, где написан сам шаблон.
 replica_drill_running() {
@@ -150,12 +154,31 @@ replica_drill_running() {
   [[ $code != 1 ]]
 }
 # prune_backups KEEP...: ротация /data/backups тома (deploy/prune-backups.sh в контейнере app). Кроме KEEP
-# остаётся копия из last-backup.json; остатки учений убираются, только когда учение не идёт. Итог — JSON.
+# остаётся копия из last-backup.json; остатки учений убираются только под общим flock, когда учение не идёт.
 prune_backups() {
-  local drills=keep-drills last=''
-  replica_drill_running || drills=drop-drills
-  last=$(jq -r '.backup | strings' "$(runtime_directory)/last-backup.json" 2>/dev/null) || last=''
-  dc exec -T app sh -s -- /data/backups "$drills" "$@" "$last" < "$repo/deploy/prune-backups.sh"
+  local drills=keep-drills last='' manifest lock_file rc=0 lock_held=0
+  manifest="$(runtime_directory)/last-backup.json"
+  if [[ -f "$manifest" ]]; then
+    if ! last=$(jq -r '.backup | strings' "$manifest" 2>/dev/null); then
+      printf 'Warning: %s is unreadable or invalid JSON; continuing backup rotation without manifest pin.\n' "$manifest" >&2
+      last=''
+    fi
+  fi
+  lock_file="$(replica_drill_lock_file)"
+  if command -v flock >/dev/null 2>&1 && mkdir -p "$(dirname "$lock_file")" 2>/dev/null; then
+    exec 8>"$lock_file"
+    if flock -n 8; then
+      lock_held=1
+      replica_drill_running || drills=drop-drills
+    fi
+  else
+    replica_drill_running || drills=drop-drills
+  fi
+  dc exec -T app sh -s -- /data/backups "$drills" "$@" "$last" < "$repo/deploy/prune-backups.sh" || rc=$?
+  if (( lock_held == 1 )); then
+    exec 8>&-
+  fi
+  return "$rc"
 }
 # install_backup BACKUP: подменить /data/ledger.db копией; прежняя база и состояние Litestream уходят в
 # /data/quarantine/<UTC>/ (ничего не удаляется). Только при остановленных app и litestream.

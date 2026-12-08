@@ -42,53 +42,58 @@ func listDir(t *testing.T, dir string) []string {
 	return names
 }
 
-func TestPruneBackupsKeepsNewestMonthFirstsAndNamed(t *testing.T) {
+func TestPruneBackupsKeepsNewestMonthLastsAndNamed(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "back ups")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	kept := []string{
-		"20260905T100000Z-aaaaaaaaaaaa.db",                                         // первая в сентябре
-		"20261001T100000Z-cccccccccccc.db",                                         // первая в октябре
+		"20260920T100000Z-bbbbbbbbbbbb.db",                                         // последняя в сентябре
 		"20261015T100000Z-dddddddddddd.db", "20261015T100000Z-dddddddddddd.db-wal", // названа полным путём
-		"20261020T100000Z-eeeeeeeeeeee.db", // названа именем
-		"20261101T000000Z-n01.db",          // первая в ноябре
+		"20261020T100000Z-eeeeeeeeeeee.db",                                         // названа именем
+		"20261025T100000Z-ffffffffffff.db", "20261025T100000Z-ffffffffffff.db-shm", // последняя в октябре
 	}
-	for i := 3; i <= 12; i++ { // десять новых
+	for i := 3; i <= 12; i++ { // десять новых (включая последнюю в ноябре)
 		kept = append(kept, fmt.Sprintf("20261102T0000%02dZ-n%02d.db", i, i))
 	}
 	foreign := []string{"pull-20261101T000000Z.db", "notes.txt", "20261101.db", "20261101T000000Z-x.db.tmp"}
 	drills := []string{"replica-drill-20261101T000000Z.db", "replica-drill-20261101T000000Z.db-wal",
 		"replica-drill-20261102T000000Z.db.tmp"}
 	removed := []string{
-		"20260920T100000Z-bbbbbbbbbbbb.db", "20260920T100000Z-bbbbbbbbbbbb.db-wal", "20260920T100000Z-bbbbbbbbbbbb.db-shm",
+		"20260905T100000Z-aaaaaaaaaaaa.db", "20260905T100000Z-aaaaaaaaaaaa.db-wal", "20260905T100000Z-aaaaaaaaaaaa.db-shm",
+		"20261001T100000Z-cccccccccccc.db",
 		"20261010T100000Z-with space.db",
-		"20261025T100000Z-ffffffffffff.db", "20261025T100000Z-ffffffffffff.db-shm",
+		"20261101T000000Z-n01.db",
 		"20261102T000002Z-n02.db",
 	}
 	create(t, dir, kept...)
 	create(t, dir, foreign...)
 	create(t, dir, drills...)
 	create(t, dir, removed...)
+	// Каталог с именем replica-drill-*.db* не должен ломать drop-drills под set -e.
+	drillDir := "replica-drill-20261103T000000Z.db.dir"
+	if err := os.Mkdir(filepath.Join(dir, drillDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
 
 	keep := []string{filepath.Join(dir, "20261015T100000Z-dddddddddddd.db"), "/elsewhere/20261020T100000Z-eeeeeeeeeeee.db", ""}
-	if got, want := prune(t, dir, "keep-drills", keep...), `{"ok":true,"backups":19,"removed":4,"drillFilesRemoved":0}`; got != want {
+	if got, want := prune(t, dir, "keep-drills", keep...), `{"ok":true,"backups":19,"removed":5,"drillFilesRemoved":0}`; got != want {
 		t.Fatalf("first run: %s, want %s", got, want)
 	}
-	want := slices.Concat(kept, foreign, drills)
+	want := slices.Concat(kept, foreign, drills, []string{drillDir})
 	slices.Sort(want)
 	if got := listDir(t, dir); !slices.Equal(got, want) {
 		t.Fatalf("after first run:\n got %q\nwant %q", got, want)
 	}
 
-	// Повтор ничего не трогает: первые копии месяцев и названные остаются навсегда.
-	if got, want := prune(t, dir, "keep-drills", keep...), `{"ok":true,"backups":15,"removed":0,"drillFilesRemoved":0}`; got != want {
+	// Повтор ничего не трогает: последние копии месяцев и названные остаются навсегда.
+	if got, want := prune(t, dir, "keep-drills", keep...), `{"ok":true,"backups":14,"removed":0,"drillFilesRemoved":0}`; got != want {
 		t.Fatalf("second run: %s, want %s", got, want)
 	}
-	if got, want := prune(t, dir, "drop-drills", keep...), `{"ok":true,"backups":15,"removed":0,"drillFilesRemoved":3}`; got != want {
+	if got, want := prune(t, dir, "drop-drills", keep...), `{"ok":true,"backups":14,"removed":0,"drillFilesRemoved":3}`; got != want {
 		t.Fatalf("drop-drills run: %s, want %s", got, want)
 	}
-	want = slices.Concat(kept, foreign)
+	want = slices.Concat(kept, foreign, []string{drillDir})
 	slices.Sort(want)
 	if got := listDir(t, dir); !slices.Equal(got, want) {
 		t.Fatalf("after drop-drills:\n got %q\nwant %q", got, want)
