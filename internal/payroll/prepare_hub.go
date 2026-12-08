@@ -80,7 +80,9 @@ func hubClawbackFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, now
 	if !st.Active() {
 		return nil
 	}
-	b.Chargebacks = &PrepareChargebacks{Rev: st.Rev}
+	// Hub unlocks the copy once this rev reaches its own: only a rev the books have taken counts (Hub's rev may also
+	// go down, hence min).
+	b.Chargebacks = &PrepareChargebacks{Rev: min(st.Rev, st.AppliedRev)}
 	if prob := st.Problem(now); prob != "" {
 		f.add("hub_chargebacks", true, "%s", prob)
 	}

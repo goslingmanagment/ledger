@@ -439,4 +439,324 @@ func TestPrepareAbsentGateAndPendingBlocker(t *testing.T) {
 	}
 }
 
-var _ = sql.ErrNoRows
+// clawbackPass runs what Rebuild does for clawbacks: reconcile them against the books, then FIFO.
+func clawbackPass(t *testing.T, s *db.Store, at time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := s.RW.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var rep Report
+	if err := reconcileClawbacks(ctx, tx, at, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if err := rebuildFIFO(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// putClawback mirrors one Hub person deduction row (state active or cancelled).
+func putClawback(t *testing.T, s *db.Store, id, txID int64, person, reportDate string, baseMills int64, state string, at time.Time) {
+	t.Helper()
+	if _, err := s.RW.ExecContext(context.Background(), `INSERT INTO hub_clawbacks(
+		id, reversal_id, reversal_kind, platform, transaction_id, page_label, model_slug,
+		target, person, report_date, base_mills, counted_base_mills, state, fan_name, decided_at, updated_at)
+		VALUES (?, ?, 'chargeback', 'onlyfans', ?, 'page-a', 'model-a', 'person', ?, ?, ?, ?, ?, 'FanAlpha', ?, ?)
+		ON CONFLICT(id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at`,
+		id, id+1000, txID, person, reportDate, baseMills, baseMills, state, ts.Format(at), ts.Format(at)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func putClawbacksOK(t *testing.T, s *db.Store, rev, appliedRev int64, at time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := s.RW.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := hub.WriteClawbacksStatus(ctx, tx, hub.ClawbacksStatus{State: "ok", Rev: rev, AppliedRev: appliedRev, LastOK: ts.Format(at)}, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func clawbackRow(t *testing.T, s *db.Store, id int64) (want int64, problem string, capMicros sql.NullInt64) {
+	t.Helper()
+	if err := s.RO.QueryRowContext(context.Background(), `SELECT COALESCE(want_micros, 0), problem, cap_micros FROM hub_clawbacks WHERE id = ?`, id).
+		Scan(&want, &problem, &capMicros); err != nil {
+		t.Fatal(err)
+	}
+	return want, problem, capMicros
+}
+
+func clawbackEntryCount(t *testing.T, s *db.Store) int {
+	t.Helper()
+	var n int
+	if err := s.RO.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM entries e LEFT JOIN entries o ON o.id = e.reverses_id
+		WHERE e.kind IN (?, ?) OR o.kind IN (?, ?)`, KindClawback, KindClawbackRestore, KindClawback, KindClawbackRestore).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func payablesBalance(t *testing.T, s *db.Store, slug string) int64 {
+	t.Helper()
+	var bal int64
+	if err := s.RO.QueryRowContext(context.Background(), `SELECT COALESCE(balance_micros, 0) FROM v_payables WHERE person = ?`, slug).Scan(&bal); err != nil {
+		t.Fatal(err)
+	}
+	return bal
+}
+
+// payClearing books a payout of amount to the person (a paid document cleared on payable:<slug>).
+func payClearing(t *testing.T, s *db.Store, num int, slug, counterparty, amount string, at time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := s.RW.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT INTO documents(num, version, type, date, category, model, counterparty, amount, amount_micros, currency, method, status, note, author, origin, recorded_at)
+		VALUES (?, 1, 'expense', ?, 'Чаттер зарплата', 'Alpha', ?, ?, ?, 'USDT', 'Bybit', 'paid', '', 'test', 'test', ?)`,
+		num, ts.Date(at), counterparty, amount, m(amount), ts.Format(at))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docID, _ := res.LastInsertId()
+	if _, err := ledger.Post(ctx, tx, ledger.Entry{
+		EffectiveAt: ts.Date(at),
+		Kind:        KindClearing,
+		DocumentID:  docID,
+		Author:      author,
+		Memo:        "выплата",
+		Lines: []ledger.Line{
+			{Account: "payable:" + slug, Amount: money.MustParse(amount)},
+			{Account: suspense, Amount: -money.MustParse(amount)},
+		},
+	}, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := rebuildFIFO(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// addDepartedDay books a departed person charlie's report day 2026-12-05 with one sale 8301 of net at 25%.
+func addDepartedDay(t *testing.T, s *db.Store, net string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := s.RW.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	must := func(q string, args ...any) {
+		t.Helper()
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if err := PutPeople(ctx, tx, []Person{
+		{Slug: "charlie", Name: "Чарли", Aliases: []string{}, Status: "departed", Position: "chatter", Workdays: []string{}, Models: []string{"Alpha"}},
+	}, "test", now); err != nil {
+		t.Fatal(err)
+	}
+	netMicros := m(net)
+	pay := money.Micros(netMicros / 4)
+	must(`INSERT INTO payroll_tabs(model, name, person, rate, kv, status, listed, fetched_at, event_id, ok_event_id, ok_at) VALUES
+		('Alpha', 'Чарли', 'charlie', 0.25, ?, 'ok', 1, ?, 1, 1, ?)`, pay.Float(), ts.Format(now), ts.Format(now))
+	must(`INSERT INTO hub_shift_reports(id, shift_id, version, person, report_date, submitted_at, total_micros, comment, current, payload, received_at, stored_at)
+		VALUES (130, 199, 1, 'charlie', '2026-12-05', ?, ?, '', 1, '{}', ?, ?)`, ts.Format(now), netMicros, ts.Format(now), ts.Format(now))
+	must(`INSERT INTO hub_shift_report_lines(report_id, seq, transaction_ref, page_label, grp, net_micros, rule_share_micros, amount_micros, counted, added, disputed)
+		VALUES (130, 1, '8301', 'page-a', 'own', ?, ?, ?, 1, 0, 0)`, netMicros, netMicros, netMicros)
+	eid, err := ledger.Post(ctx, tx, ledger.Entry{
+		EffectiveAt: "2026-12-05",
+		Kind:        KindAccrual,
+		Memo:        "начисление Alpha/Чарли за 2026-12-05 из отчёта смены",
+		Author:      author,
+		SourceKey:   accrualKey("Alpha", "Чарли", "2026-12-05", 1, SourceReports),
+		Lines: []ledger.Line{
+			{Account: salary, Amount: pay},
+			{Account: "payable:charlie", Amount: -pay},
+		},
+	}, t0("2026-12-06T01:00:00+03:00"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(`INSERT INTO report_accrual_entries(entry_id, net_micros, rate, fix_micros, hub_reports, sale_refs, hub_pots, pages)
+		VALUES (?, ?, 0.25, 0, '[130]', '["8301"]', '[]', json_array(json_object('page', 'page-a', 'micros', ?)))`, eid, netMicros, netMicros)
+	if err := rebuildFIFO(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Hub's rev reaches Hub's copy lock only once the books took it: a mirrored rev the rebuild has not applied yet
+// is the applied one in the brief and blocks the payout.
+func TestPrepareChargebacksRevIsTheAppliedOne(t *testing.T) {
+	s, now := openClawbackBook(t)
+	putClawbacksOK(t, s, 2, 1, now)
+	b := prepare(t, s, "alfa", ts.Format(now))
+	if b.Chargebacks == nil || b.Chargebacks.Rev != 1 {
+		t.Fatalf("chargebacks %+v: want rev 1 (applied)", b.Chargebacks)
+	}
+	blocked := false
+	for _, f := range b.Flags {
+		if f.Kind == "hub_chargebacks" && f.Blocker {
+			blocked = true
+		}
+	}
+	if !blocked {
+		t.Fatalf("no hub_chargebacks blocker while the books lag: %+v", b.Flags)
+	}
+
+	putClawbacksOK(t, s, 2, 2, now)
+	b = prepare(t, s, "alfa", ts.Format(now))
+	if b.Chargebacks == nil || b.Chargebacks.Rev != 2 || flagKinds(b)["hub_chargebacks"] {
+		t.Fatalf("applied: chargebacks %+v flags %+v", b.Chargebacks, b.Flags)
+	}
+}
+
+// A sale found neither in the booked version nor in the mirror's current one waits («not_booked_yet»), unless a clean
+// current report of that day leaves it out: then nothing is deducted. A booked sale is deducted.
+func TestClawbackOfASaleNotInTheBooks(t *testing.T) {
+	s, now := openClawbackBook(t)
+	putClawbacksOK(t, s, 1, 1, now)
+	// 12-07: a clean current report of alfa that does not have sale 8021.
+	if _, err := s.RW.Exec(`INSERT INTO hub_shift_reports(id, shift_id, version, person, report_date, submitted_at, total_micros, comment, current, payload, received_at, stored_at)
+		VALUES (124, 192, 1, 'alfa', '2026-12-07', ?, 50000000, '', 1, '{}', ?, ?)`, ts.Format(now), ts.Format(now), ts.Format(now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RW.Exec(`INSERT INTO hub_shift_report_lines(report_id, seq, transaction_ref, page_label, grp, net_micros, rule_share_micros, amount_micros, counted, added, disputed)
+		VALUES (124, 1, '8020', 'page-a', 'own', 50000000, 50000000, 50000000, 1, 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	// 12-09: the only current version was stored with a problem.
+	if _, err := s.RW.Exec(`INSERT INTO hub_shift_reports(id, shift_id, version, person, report_date, submitted_at, total_micros, comment, current, problem, payload, received_at)
+		VALUES (125, 193, 1, 'alfa', '2026-12-09', ?, 0, '', 1, 'unknown_page', '{}', ?)`, ts.Format(now), ts.Format(now)); err != nil {
+		t.Fatal(err)
+	}
+	putClawback(t, s, 31, 8010, "alfa", "2026-12-06", 40_000, "active", now)  // no report of the day in the mirror
+	putClawback(t, s, 32, 8021, "alfa", "2026-12-07", 40_000, "active", now)  // a clean report without the sale
+	putClawback(t, s, 33, 8030, "alfa", "2026-12-09", 40_000, "active", now)  // the day's version has a problem
+	putClawback(t, s, 34, 8001, "alfa", "2026-12-05", 120_000, "active", now) // booked
+	clawbackPass(t, s, now)
+
+	for _, c := range []struct {
+		id      int64
+		want    int64
+		problem string
+	}{{31, 0, "not_booked_yet"}, {32, 0, ""}, {33, 0, "not_booked_yet"}, {34, m("30"), ""}} {
+		want, problem, _ := clawbackRow(t, s, c.id)
+		if want != c.want || problem != c.problem {
+			t.Errorf("clawback %d: want %d problem %q, expected %d %q", c.id, want, problem, c.want, c.problem)
+		}
+	}
+	if got := balanceOf(t, s, "alfa"); got != m("170") {
+		t.Fatalf("alfa balance = %d, want 170 (only the booked sale deducted)", got)
+	}
+	checkPayableInvariant(t, s, "alfa")
+	if !flagKinds(prepare(t, s, "alfa", ts.Format(now)))["hub_chargeback_applying"] {
+		t.Fatal("a deduction waiting for its report must block the payout")
+	}
+}
+
+// A departed person's settled deduction re-decided to a smaller base (Hub cancels the row and inserts a new one): the
+// restore gives the balance back to the new row, so the person keeps the difference only, and later passes post nothing.
+func TestDepartedReDecidedDeductionUsesTheRestoredBalance(t *testing.T) {
+	for _, c := range []struct {
+		name, net string
+		pay       string // a payout settling the first deduction; empty — it closes by itself at zero balance
+	}{
+		{name: "closed at zero", net: "160"},
+		{name: "settled by a payout", net: "400", pay: "60"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, now := openClawbackBook(t)
+			putClawbacksOK(t, s, 1, 1, now)
+			addDepartedDay(t, s, c.net, now)
+			putClawback(t, s, 41, 8301, "charlie", "2026-12-05", 160_000, "active", now) // 160 × 25% = 40
+			clawbackPass(t, s, now)
+			if want, _, _ := clawbackRow(t, s, 41); want != m("40") {
+				t.Fatalf("first deduction = %d, want 40", want)
+			}
+			if c.pay != "" {
+				payClearing(t, s, 90, "charlie", "Чарли", c.pay, now.Add(10*time.Minute))
+			}
+			if bal := payablesBalance(t, s, "charlie"); bal != 0 {
+				t.Fatalf("balance before the re-decision = %d, want 0", bal)
+			}
+
+			at := now.Add(20 * time.Minute)
+			putClawback(t, s, 41, 8301, "charlie", "2026-12-05", 160_000, "cancelled", at)
+			putClawback(t, s, 42, 8301, "charlie", "2026-12-05", 80_000, "active", at) // 80 × 25% = 20
+			clawbackPass(t, s, at)
+			want, _, capMicros := clawbackRow(t, s, 42)
+			if want != m("20") || !capMicros.Valid || capMicros.Int64 != m("40") {
+				t.Fatalf("new row: want %d cap %+v, expected 20 and cap 40", want, capMicros)
+			}
+			if bal := payablesBalance(t, s, "charlie"); bal != m("20") {
+				t.Fatalf("balance = %d, want 20", bal)
+			}
+			checkPayableInvariant(t, s, "charlie")
+
+			n := clawbackEntryCount(t, s)
+			for i := 1; i <= 2; i++ {
+				clawbackPass(t, s, at.Add(time.Duration(i)*time.Minute))
+			}
+			if got := clawbackEntryCount(t, s); got != n {
+				t.Fatalf("later passes posted %d entries", got-n)
+			}
+			if bal := payablesBalance(t, s, "charlie"); bal != m("20") {
+				t.Fatalf("balance after later passes = %d, want 20", bal)
+			}
+		})
+	}
+}
+
+// An advance with an open deduction: nothing to pay, and the lines (advance included) still add up to the debt, with no
+// false «fifo».
+func TestPrepareAdvanceWithOpenDeduction(t *testing.T) {
+	s, now := openClawbackBook(t)
+	putClawbacksOK(t, s, 1, 1, now)
+	payClearing(t, s, 91, "alfa", "Альфа", "250", now) // 200 owed: 50 paid ahead
+	at := now.Add(10 * time.Minute)
+	putClawback(t, s, 51, 8001, "alfa", "2026-12-05", 120_000, "active", at)
+	putClawback(t, s, 52, 8002, "alfa", "2026-12-05", 80_000, "active", at)
+	putClawback(t, s, 53, 8003, "alfa", "2026-12-05", 40_000, "active", at) // 240 × 25% = 60
+	clawbackPass(t, s, at)
+
+	b := prepare(t, s, "alfa", ts.Format(at))
+	if b.AmountMicros != -m("110") {
+		t.Fatalf("amount = %d, want -110", b.AmountMicros)
+	}
+	if flagKinds(b)["fifo"] {
+		t.Fatalf("false fifo flag: %+v", b.Flags)
+	}
+	var pay, shown int64
+	for _, l := range b.Lines {
+		pay += l.PayMicros
+		shown += l.ShownMicros
+	}
+	if pay != b.AmountMicros || shown != b.AmountMicros {
+		t.Fatalf("lines pay %d shown %d, amount %d: %+v", pay, shown, b.AmountMicros, b.Lines)
+	}
+	if !strings.Contains(b.Nothing, "минус 110.00") || !strings.Contains(b.Nothing, "вперёд 50.00") {
+		t.Fatalf("nothing = %q", b.Nothing)
+	}
+}

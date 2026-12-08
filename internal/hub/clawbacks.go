@@ -100,6 +100,11 @@ func (s ClawbacksStatus) Problem(now time.Time) string {
 	if len(s.HeldPages) > 0 {
 		return fmt.Sprintf("ключ ledger не видит страницы хаба с чарджбэками (%d): выдать доступ в хабе", len(s.HeldPages))
 	}
+	// The snapshot is mirrored but the books have not taken it yet (the rebuild after it failed or is still running):
+	// a payout now would miss the deductions.
+	if s.AppliedRev < s.Rev {
+		return fmt.Sprintf("вычеты чарджбэков хаба ещё не проведены в долгах (rev %d из %d): пересборка не прошла — ledger payroll rebuild", s.AppliedRev, s.Rev)
+	}
 	t, err := ts.Parse(s.LastOK)
 	if err != nil || now.Sub(t) > ClawbacksMaxAge {
 		return "снимок вычетов чарджбэков хаба не обновлялся больше 10 минут: " + s.LastOK
@@ -209,7 +214,8 @@ func init() {
 	})
 	server.Register(func(s *server.Server) {
 		s.Mux.Handle("POST /v1/hub/clawbacks/sync", auth.RequireAny(s, []string{auth.ScopePayouts, auth.ScopeDecide}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			st, err := SyncConfiguredClawbacks(r.Context(), s.Store, time.Now())
+			// Hub's ping gives up after a few seconds; its disconnect must not cancel the rebuild mid-transaction.
+			st, err := SyncConfiguredClawbacks(context.WithoutCancel(r.Context()), s.Store, time.Now())
 			if err != nil {
 				s.Log.Error("hub clawbacks sync", "key", auth.KeyName(r.Context()), "err", err)
 				server.WriteError(w, http.StatusBadGateway, err.Error())

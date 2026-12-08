@@ -343,10 +343,26 @@ func PreparePayout(ctx context.Context, db *sql.DB, slug string, now time.Time) 
 		unfinished(b.Lines, card, now, f)
 	} else {
 		if len(clawbacks) > 0 {
-			b.Lines = prepareLines(unpaid, clawbacks, cells, pt, b.AmountMicros, b.AccrualFrom, memos, f)
-			if b.AmountMicros < 0 {
+			// The debt may hold an advance (payable_days kind advance, unpaid < 0) the day lines leave out: it is its own
+			// line, so the lines still add up to the debt and no false «fifo» comes up.
+			var adv int64
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(unpaid), 0) FROM payable_days
+				WHERE person = ? AND kind = 'advance'`, slug).Scan(&adv); err != nil {
+				return b, err
+			}
+			b.Lines = prepareLines(unpaid, clawbacks, cells, pt, b.AmountMicros-adv, b.AccrualFrom, memos, f)
+			if adv != 0 {
+				b.Lines = withAdvanceLine(b.Lines, adv, b.AmountMicros)
+			}
+			switch {
+			case b.AmountMicros < 0 && adv != 0:
+				b.Nothing = fmt.Sprintf("выплачено вперёд %s, с вычетами чарджбэков минус %s: платить нечего, перенесётся на следующие смены",
+					money.Micros(-adv).Cents(), money.Micros(-b.AmountMicros).Cents())
+			case b.AmountMicros < 0:
 				b.Nothing = fmt.Sprintf("после вычетов чарджбэков минус %s: платить нечего, перенесётся на следующие смены", money.Micros(-b.AmountMicros).Cents())
-			} else {
+			case adv != 0:
+				b.Nothing = "долга нет (закрыто выплаченным вперёд и вычетами чарджбэков): платить нечего"
+			default:
 				b.Nothing = "долга нет (закрыто вычетами чарджбэков): платить нечего"
 			}
 		} else {
@@ -776,7 +792,10 @@ func clawbackPrepareLines(items []prepClawback) []*PrepareLine {
 			if fanStr != "" {
 				head += " (" + fanStr + ")"
 			}
-			if g.hasRate && !g.mixedRate && g.baseSum > 0 {
+			// The formula is printed only when it holds to the cent: the open part (a departed person's waived part, a
+			// delta after a settled deduction) is not the whole base × rate.
+			expected := int64(money.RoundCents(money.Micros(math.Round(float64(g.baseSum) * g.rate))))
+			if g.hasRate && !g.mixedRate && g.baseSum > 0 && abs(expected-abs(shown)) < 10_000 {
 				rateStr := strconv.FormatFloat(money.RoundN(g.rate*100, 6), 'f', -1, 64) + "%"
 				l.Text = fmt.Sprintf("%s: %s × %s = −%s", head, money.Micros(g.baseSum).Cents(), rateStr, amt(abs(shown)))
 			} else {
@@ -991,6 +1010,28 @@ func prepareLines(unpaid []prepUnpaid, clawbacks []prepClawback, cells map[strin
 		}
 		out = append(out, *l)
 	}
+	if d := int64(money.RoundCents(money.Micros(amount))) - shown; d != 0 {
+		out = append(out, PrepareLine{Kind: LineRounding, ShownMicros: d, Text: "округление долей цента: " + signedAmt(d)})
+	}
+	return out
+}
+
+// withAdvanceLine adds the advance (adv < 0) as its own line to lines made for amount − adv, and makes the rounding line
+// the difference to amount again.
+func withAdvanceLine(lines []PrepareLine, adv, amount int64) []PrepareLine {
+	shownAdv := int64(money.RoundCents(money.Micros(adv)))
+	out := make([]PrepareLine, 0, len(lines)+2)
+	var shown int64
+	for _, l := range lines {
+		if l.Kind == LineRounding {
+			continue
+		}
+		out = append(out, l)
+		shown += l.ShownMicros
+	}
+	out = append(out, PrepareLine{Kind: LineOther, PayMicros: adv, ShownMicros: shownAdv,
+		Text: fmt.Sprintf("выплачено вперёд: −%s", amt(abs(shownAdv)))})
+	shown += shownAdv
 	if d := int64(money.RoundCents(money.Micros(amount))) - shown; d != 0 {
 		out = append(out, PrepareLine{Kind: LineRounding, ShownMicros: d, Text: "округление долей цента: " + signedAmt(d)})
 	}
