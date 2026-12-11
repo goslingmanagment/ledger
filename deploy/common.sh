@@ -154,7 +154,8 @@ replica_drill_running() {
   [[ $code != 1 ]]
 }
 # prune_backups KEEP...: ротация /data/backups тома (deploy/prune-backups.sh в контейнере app). Кроме KEEP
-# остаётся копия из last-backup.json; остатки учений убираются только под общим flock, когда учение не идёт.
+# остаётся копия из last-backup.json. Остатки учений убираются, только когда общий flock удержан и учение не идёт:
+# нет flock, нет каталога замка или замок занят — keep-drills. fd 8 не передаётся dc и не переживает вызов.
 prune_backups() {
   local drills=keep-drills last='' manifest lock_file rc=0 lock_held=0
   manifest="$(runtime_directory)/last-backup.json"
@@ -165,16 +166,16 @@ prune_backups() {
     fi
   fi
   lock_file="$(replica_drill_lock_file)"
-  if command -v flock >/dev/null 2>&1 && mkdir -p "$(dirname "$lock_file")" 2>/dev/null; then
-    exec 8>"$lock_file"
+  if command -v flock >/dev/null 2>&1 && mkdir -p "$(dirname "$lock_file")" 2>/dev/null \
+    && { exec 8>"$lock_file"; } 2>/dev/null; then
     if flock -n 8; then
       lock_held=1
       replica_drill_running || drills=drop-drills
+    else
+      exec 8>&-
     fi
-  else
-    replica_drill_running || drills=drop-drills
   fi
-  dc exec -T app sh -s -- /data/backups "$drills" "$@" "$last" < "$repo/deploy/prune-backups.sh" || rc=$?
+  dc exec -T app sh -s -- /data/backups "$drills" "$@" "$last" < "$repo/deploy/prune-backups.sh" 8>&- || rc=$?
   if (( lock_held == 1 )); then
     exec 8>&-
   fi
