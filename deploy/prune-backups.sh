@@ -1,9 +1,11 @@
 #!/bin/sh
 # Ротация копий deploy.sh: prune-backups.sh DIR keep-drills|drop-drills [KEEP...]
 # deploy.sh передаёт этот файл в контейнер app через stdin (sh -s), DIR там — /data/backups. POSIX sh (busybox).
-# Копия deploy.sh — DIR/<UTC ГГГГММДДTччммссZ>-<коммит>.db. Остаются 10 новых, последняя копия каждого месяца
-# (UTC) и названные в KEEP (полный путь или имя файла); у удалённой уходят и её -wal/-shm. drop-drills убирает
-# остатки учений replica-drill-*.db*: deploy.sh просит это, только когда учение не идёт. Других файлов не трогает.
+# Копия deploy.sh — ровно DIR/<UTC ГГГГММДДTччммссZ>-<12 строчных hex коммита>.db (deploy.sh: ${target:0:12}).
+# Ручные копии с любым другим именем (before-manual-repair и т. п.) ротация не видит: не считает, не удаляет
+# и не делает «последней в месяце». Остаются 10 новых, последняя копия каждого месяца (UTC) и названные в KEEP
+# (полный путь или имя файла); у удалённой уходят и её -wal/-shm. drop-drills убирает остатки учений
+# replica-drill-*.db*: deploy.sh просит это, только когда учение не идёт. Других файлов не трогает.
 # Печатает одну строку JSON с итогом.
 set -eu
 export LC_ALL=C
@@ -12,7 +14,8 @@ dir=$1 drills=$2
 shift 2
 case $drills in keep-drills | drop-drills) ;; *) echo "Unknown drills mode: $drills" >&2; exit 2 ;; esac
 newest=10
-pattern='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z-*.db'
+hex='[0-9a-f]'
+pattern="[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z-$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex.db"
 total=0 removed=0 drill_files=0
 
 maybe_remove() {
