@@ -67,6 +67,8 @@ func TestPruneBackupsKeepsNewestMonthLastsAndNamed(t *testing.T) {
 		"20260930T235959Z-before-manual-repair.db", // старая маска делала её «последней в сентябре» и удаляла bbbb…
 		"20261201T120000Z-before-manual-repair.db", // новее всех — старая маска выталкивала релизную из 10 новых
 		"20261005T100000Z-ABCDEF012345.db",         // прописные hex — deploy.sh так не пишет
+		"replica-drill-20261012T120000Z-before-manual-repair.db",
+		"replica-drill-20261012T120000Z.db.before-manual-repair",
 	}
 	drills := []string{"replica-drill-20261101T000000Z.db", "replica-drill-20261101T000000Z.db-wal",
 		"replica-drill-20261102T000000Z.db.tmp"}
