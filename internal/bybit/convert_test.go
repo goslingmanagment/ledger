@@ -69,6 +69,64 @@ func TestConvertPostsOnceAndRespectsTheJournal(t *testing.T) {
 			t.Errorf("%s = %s (%v), want %s", acct, got, err, want)
 		}
 	}
+	// The owner's row «Bybit Convert» of the swap's difference answers for it; the swap posts nothing.
+	if _, _, err := ledger.PutDocument(ctx, s.RW, ledger.Document{Num: 2, Date: "2026-10-31", Type: "expense", Category: "Комиссии", Counterparty: "Bybit", Model: "—",
+		Amount: "0.02", Currency: "USDT", Method: "Bybit Convert", Status: "paid", Note: "x", Author: "t", Origin: "t"}, now); err != nil {
+		t.Fatal(err)
+	}
+	if conv, err = ConvertedFunding(ctx, s.RO); err != nil || !conv["5"] || !conv["6"] {
+		t.Errorf("swap with its row: converted %v %v", conv, err)
+	}
+	if n, err := PostConverts(ctx, s.RW, now); err != nil || n != 0 {
+		t.Fatalf("swap posted %d %v", n, err)
+	}
+}
+
+// A coin bought for USDC is a purchase like one for USDT: USDC is cash on bybit.
+func TestConvertPurchaseForUSDC(t *testing.T) {
+	ctx := context.Background()
+	s, err := db.Open(filepath.Join(t.TempDir(), "l.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, r := range []FundingRow{
+		{ID: "1", Coin: "USDT", Signed: "-200", Type: "Convert", At: "2026-12-10T20:09:01+03:00"},
+		{ID: "2", Coin: "USDC", Signed: "198.68259", Type: "Convert", At: "2026-12-10T20:09:02+03:00"},
+		{ID: "3", Coin: "USDC", Signed: "-199.355114", Type: "Convert", At: "2026-12-15T04:10:32+03:00"},
+		{ID: "4", Coin: "BTC", Signed: "0.00431759148", Type: "Convert", At: "2026-12-15T04:10:33+03:00"},
+	} {
+		if _, _, err := ledger.AddEvent(ctx, s.RW, r.Event(), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := PostConverts(ctx, s.RW, now); err != nil || n != 1 {
+		t.Fatalf("posted %d %v, want 1", n, err)
+	}
+	for acct, want := range map[string]string{"bybit": "-199.355114", "bybit:btc": "199.355114"} {
+		got, err := ledger.Balance(ctx, s.RO, acct, "", "")
+		if err != nil || got != money.MustParse(want) {
+			t.Errorf("%s = %s (%v), want %s", acct, got, err, want)
+		}
+	}
+	var memo string
+	if err := s.RO.QueryRowContext(ctx, `SELECT memo FROM entries WHERE source_key = 'bybit:convert:funding:3'`).Scan(&memo); err != nil || memo != "покупка BTC за USDC на Bybit" {
+		t.Errorf("purchase entry: %q %v", memo, err)
+	}
+	// The swap USDT → USDC waits for the owner's row of its difference 1.32.
+	conv, err := ConvertedFunding(ctx, s.RO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{"1": false, "2": false, "3": true, "4": true} {
+		if conv[id] != want {
+			t.Errorf("converted[%s] = %v, want %v", id, conv[id], want)
+		}
+	}
 }
 
 // Rows are written later than the movement: the conversion follows them by a reversal and a new entry.

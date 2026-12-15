@@ -23,6 +23,9 @@ import (
 // every run compares what the conversion should post now with what stands: a change is a reversal and a
 // new entry. A purchase of a coin for USDT is the mirror: the USDT paid leaves bybit and stands on the
 // coin's account as its book value, so the journal's payments in the coin come off what was paid for it.
+// Any stable coin is cash on bybit (ledger.StableCoins): a coin bought or sold for USDC is the same entry.
+// A swap of two stable coins leaves the money on bybit and only its difference is money: no entry, the
+// owner's row «Bybit Convert» of that difference answers for it (#746 for the swap of 2026-12-10).
 
 // convertGap is how far apart the two legs of one conversion may stand in the Funding log: Bybit writes
 // them in one second or in neighbouring ones.
@@ -36,27 +39,30 @@ type convertRow struct {
 	delta float64
 }
 
-// convertPair is a conversion of the Funding log: a coin went out and USDT came in (a sale), or USDT went
-// out and a coin came in (a purchase).
+// convertPair is a conversion of the Funding log: a coin went out and a stable coin came in (a sale), or
+// a stable coin went out and a coin came in (a purchase), or one stable coin went into another (a swap).
 type convertPair struct {
-	at      string // the later leg: the conversion is done
-	usdt    convertRow
+	at      string     // the later leg: the conversion is done
+	usdt    convertRow // the stable leg (USDT, USDC, …); in a swap the one that went out
 	coin    string
-	qty     float64 // how much of the coin was sold or bought
+	qty     float64 // how much of the coin was sold or bought; in a swap how much of the stable coin came in
 	buy     bool
+	swap    bool
 	account string // the coin's book account; empty when there is none and the owner decides
 	ids     []string
 }
 
-// convertLegs tells whether two Funding rows can be the legs of one conversion: opposite signs, one of them
-// USDT and the other a coin.
+func stable(coin string) bool { return ledger.StableCoins[strings.ToUpper(coin)] }
+
+// convertLegs tells whether two Funding rows can be the legs of one conversion: opposite signs, two coins,
+// at least one of them stable.
 func convertLegs(a, b convertRow) bool {
-	return a.delta*b.delta < 0 && (a.coin == "USDT") != (b.coin == "USDT")
+	return a.delta*b.delta < 0 && a.coin != b.coin && (stable(a.coin) || stable(b.coin))
 }
 
 // convertPairs reads the conversions of the Funding log in time order. The legs of one second pair first,
-// then a leg left alone pairs with the next lone leg at most convertGap later. Anything else (USDC swaps,
-// sales for another coin) is not a pair or has no book account and stays for the owner.
+// then a leg left alone pairs with the next lone leg at most convertGap later. Anything else (a sale for
+// another coin, a coin without a book account) stays for the owner.
 func convertPairs(ctx context.Context, q ledger.Querier) ([]convertPair, error) {
 	rows, err := q.QueryContext(ctx, `SELECT source_id, occurred_at, payload FROM events WHERE source = 'bybit' AND kind = 'funding'
 		AND json_extract(payload, '$.type') = 'Convert' ORDER BY occurred_at, source_id`)
@@ -117,8 +123,16 @@ func convertPairs(ctx context.Context, q ledger.Querier) ([]convertPair, error) 
 	var pairs []convertPair
 	for _, f := range found {
 		a, b := legs[f[0]], legs[f[1]]
+		if stable(a.coin) && stable(b.coin) {
+			out, in := a, b
+			if b.delta < 0 {
+				out, in = b, a
+			}
+			pairs = append(pairs, convertPair{at: b.at, usdt: out, coin: in.coin, qty: in.delta, swap: true, ids: []string{a.id, b.id}})
+			continue
+		}
 		usdt, coin := a, b
-		if b.coin == "USDT" {
+		if stable(b.coin) {
 			usdt, coin = b, a
 		}
 		p := convertPair{at: b.at, usdt: usdt, coin: coin.coin, qty: math.Abs(coin.delta), buy: usdt.delta < 0, ids: []string{a.id, b.id}}
@@ -144,7 +158,15 @@ func ConvertedFunding(ctx context.Context, q ledger.Querier) (map[string]bool, e
 	}
 	ids := map[string]bool{}
 	for _, p := range pairs {
-		if p.account == "" {
+		if p.swap {
+			answered, err := swapAnswered(ctx, q, p)
+			if err != nil {
+				return nil, err
+			}
+			if !answered {
+				continue
+			}
+		} else if p.account == "" {
 			continue
 		}
 		for _, id := range p.ids {
@@ -162,16 +184,17 @@ func PostConverts(ctx context.Context, q ledger.Querier, now time.Time) (int, er
 	}
 	posted := 0
 	for _, p := range pairs {
-		if p.account == "" {
-			continue // a coin without a book account stays for the owner
+		if p.swap || p.account == "" {
+			continue // a swap or a coin without a book account stays for the owner
 		}
 		key := "bybit:convert:" + p.usdt.id
-		memo, changed := "продажа "+p.coin+" за USDT на Bybit", "сторно: журнал изменил продажу "+p.coin
+		cash := p.usdt.coin
+		memo, changed := "продажа "+p.coin+" за "+cash+" на Bybit", "сторно: журнал изменил продажу "+p.coin
 		var want []ledger.Line
 		if p.buy {
-			memo, changed = "покупка "+p.coin+" за USDT на Bybit", "сторно: изменилась покупка "+p.coin
+			memo, changed = "покупка "+p.coin+" за "+cash+" на Bybit", "сторно: изменилась покупка "+p.coin
 			want = buyLines(p)
-		} else if want, err = convertLines(ctx, q, key, p.at, p.coin, p.account, p.qty, money.FromFloat(p.usdt.delta)); err != nil {
+		} else if want, err = convertLines(ctx, q, key, p.at, p.coin, p.account, p.qty, cash, money.FromFloat(p.usdt.delta)); err != nil {
 			return posted, fmt.Errorf("%s: %w", key, err)
 		}
 		active, revisions, err := activeConvert(ctx, q, key)
@@ -206,21 +229,21 @@ func PostConverts(ctx context.Context, q ledger.Querier, now time.Time) (int, er
 	return posted, nil
 }
 
-// buyLines is what a purchase posts: the USDT paid moves from bybit to the coin's account, where it is the
-// coin's book value; there is no difference of the price until the coin is spent.
+// buyLines is what a purchase posts: the stable coin paid moves from bybit to the coin's account, where it is
+// the coin's book value; there is no difference of the price until the coin is spent.
 func buyLines(p convertPair) []ledger.Line {
 	paid := money.FromFloat(-p.usdt.delta)
 	if paid <= 0 {
 		return nil
 	}
 	return []ledger.Line{
-		{Account: "bybit", Amount: -paid, Currency: "USDT", Memo: "покупка " + p.coin},
+		{Account: "bybit", Amount: -paid, Currency: p.usdt.coin, Memo: "покупка " + p.coin},
 		{Account: p.account, Amount: paid, Memo: "книжная стоимость купленного"},
 	}
 }
 
 // convertLines is what a conversion should post now: nothing when a journal row already counted the USDT.
-func convertLines(ctx context.Context, q ledger.Querier, key, at, coin, account string, sold float64, got money.Micros) ([]ledger.Line, error) {
+func convertLines(ctx context.Context, q ledger.Querier, key, at, coin, account string, sold float64, cash string, got money.Micros) ([]ledger.Line, error) {
 	var journaled int
 	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM v_documents WHERE method LIKE '%Convert USDT%' AND status = 'paid'
 		AND abs(amount_micros - ?) < 20000 AND abs(julianday(date) - julianday(?)) <= 3`, int64(got), at[:10]).Scan(&journaled); err != nil {
@@ -250,7 +273,7 @@ func convertLines(ctx context.Context, q ledger.Querier, key, at, coin, account 
 	if left > 1e-9 && sold > 0 {
 		cost = money.FromFloat(book.Float() * sold / (left + sold))
 	}
-	lines := []ledger.Line{{Account: "bybit", Amount: got, Currency: "USDT", Memo: "продажа " + coin}}
+	lines := []ledger.Line{{Account: "bybit", Amount: got, Currency: cash, Memo: "продажа " + coin}}
 	if cost != 0 {
 		lines = append(lines, ledger.Line{Account: account, Amount: -cost, Memo: "книжная стоимость проданного"})
 	}
@@ -262,6 +285,19 @@ func convertLines(ctx context.Context, q ledger.Querier, key, at, coin, account 
 		lines = append(lines, ledger.Line{Account: "income:other", Amount: -diff, Memo: memo})
 	}
 	return lines, nil
+}
+
+// swapAnswered tells whether a swap of stable coins needs nothing more: its difference is under a cent, or a
+// paid row «Bybit Convert» of that difference (to a cent either way) stands within three days of it.
+func swapAnswered(ctx context.Context, q ledger.Querier, p convertPair) (bool, error) {
+	diff := money.FromFloat(math.Abs(-p.usdt.delta - p.qty))
+	if diff < money.MustParse("0.01") {
+		return true, nil
+	}
+	var n int
+	err := q.QueryRowContext(ctx, `SELECT count(*) FROM v_documents WHERE method LIKE 'Bybit Convert%' AND status = 'paid'
+		AND abs(amount_micros - ?) < 10000 AND abs(julianday(date) - julianday(?)) <= 3`, int64(diff), p.at[:10]).Scan(&n)
+	return n > 0, err
 }
 
 // activeConvert finds the conversion's entry that stands and how many revisions it had.
