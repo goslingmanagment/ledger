@@ -1,12 +1,14 @@
 package reports
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -111,8 +113,34 @@ func PostSourceID(peer string, topic, msgID int64, text, editedAt string) string
 	return fmt.Sprintf("%s:%d:%d:%s", peer, topic, msgID, hex.EncodeToString(sum[:])[:12])
 }
 
+// Telegram returns the current display name when the same message is read
+// again. Only that field may drift, and only for an identified author.
+// Retain unknown fields and number precision when comparing payloads.
+func samePost(old, next events.Event) bool {
+	if old.Kind != PostKindPost || next.Kind != old.Kind || old.OccurredAt != next.OccurredAt {
+		return false
+	}
+	var values [2]map[string]any
+	for i, raw := range []json.RawMessage{old.Payload, next.Payload} {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&values[i]); err != nil {
+			return false
+		}
+		id, _ := values[i]["sender_id"].(string)
+		if n, err := strconv.ParseInt(id, 10, 64); err != nil || n <= 0 {
+			return false
+		}
+		if _, ok := values[i]["sender"].(string); !ok {
+			return false
+		}
+		delete(values[i], "sender")
+	}
+	return reflect.DeepEqual(values[0], values[1])
+}
+
 func init() {
-	events.Register(events.Source{Name: PostSource,
+	events.Register(events.Source{Name: PostSource, SameEvent: samePost,
 		Arrive: func(ctx context.Context, tx *sql.Tx, a events.Arrival) (bool, error) {
 			var e PostEvent
 			if err := json.Unmarshal(a.Payload, &e); err != nil || e.Peer == "" || e.MsgID <= 0 {
