@@ -63,6 +63,9 @@ type Source struct {
 	// FirstWins: the first record of a fact stays and a later one with other text is a repeat, not a
 	// conflict. For a source with two doors (a collector and a one-off import) describing one message.
 	FirstWins bool
+	// SameEvent can recognize a replay with changed presentation metadata.
+	// Called only for a payload conflict on an existing source and source ID.
+	SameEvent func(stored, incoming Event) bool
 }
 
 var (
@@ -160,7 +163,21 @@ func Accept(ctx context.Context, store *db.Store, batch []Event, now time.Time) 
 			OccurredAt: e.OccurredAt, Payload: e.Payload}, now)
 		src, _ := lookup(e.Source)
 		if errors.Is(err, ledger.ErrEventConflict) {
-			if !src.FirstWins {
+			repeat := src.FirstWins
+			if !repeat && src.SameEvent != nil {
+				previous := Event{Source: e.Source, SourceID: e.SourceID}
+				var payload string
+				if readErr := tx.QueryRowContext(ctx, `SELECT kind, COALESCE(occurred_at, ''), payload FROM events WHERE id = ?`, id).
+					Scan(&previous.Kind, &previous.OccurredAt, &payload); readErr != nil {
+					return ans, readErr
+				}
+				previous.Payload = json.RawMessage(payload)
+				if src.SameEvent(previous, e) {
+					repeat = true
+					e = previous // Hooks must see the stored fact, including its original name.
+				}
+			}
+			if !repeat {
 				ans.OK = false
 				ans.Results = append(ans.Results, Result{SourceID: e.SourceID, ID: id, Conflict: err.Error()})
 				continue

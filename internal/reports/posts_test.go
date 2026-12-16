@@ -724,3 +724,60 @@ func TestCollectStopsOnFullFinalPage(t *testing.T) {
 		t.Fatal(got, calls, err)
 	}
 }
+func TestPostReplayAfterSenderRename(t *testing.T) {
+	s := postBook(t)
+	const at = "2026-11-09T01:00:00Z"
+	ctx := context.Background()
+	original := PostEvent{Peer: peer, Topic: 4, MsgID: 19, Date: at, Sender: "Original", SenderID: "501", Text: "Synthetic report"}
+	key := PostSourceID(peer, 4, 19, original.Text, "")
+	event := func(post PostEvent) events.Event {
+		payload, err := json.Marshal(post)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return events.Event{Source: PostSource, SourceID: key, Kind: PostKindPost, OccurredAt: at, Payload: payload}
+	}
+	retry := original
+	retry.Sender = "Renamed"
+	got, err := events.Accept(ctx, s, []events.Event{event(original), event(retry)}, ts.Now())
+	if err != nil || !got.OK || got.Inserted != 1 || got.Repeated != 1 || len(got.Results) != 2 || got.Results[0].ID != got.Results[1].ID || len(got.Settle) != 0 {
+		t.Fatalf("replayed post: %+v %v", got, err)
+	}
+	var sender string
+	if err := s.RW.QueryRow("SELECT json_extract(payload,'$.sender') FROM events WHERE id=?", got.Results[0].ID).Scan(&sender); err != nil || sender != original.Sender {
+		t.Fatalf("original sender %q: %v", sender, err)
+	}
+	for _, field := range []string{"sender_id", "text", "date", "edited_at", "topic", "peer", "msg_id", "extra", "missing", "invalid", "kind", "occurred_at"} {
+		bad := event(retry)
+		var v map[string]any
+		if err := json.Unmarshal(bad.Payload, &v); err != nil {
+			t.Fatal(err)
+		}
+		switch field {
+		case "kind":
+			bad.Kind = PostKindRetract
+		case "occurred_at":
+			bad.OccurredAt = "2026-11-09T01:01:00Z"
+		case "missing":
+			delete(v, "sender_id")
+		case "invalid":
+			v["sender"] = 123
+		case "sender_id":
+			v[field] = "502"
+		default:
+			v[field] = "different"
+		}
+		bad.Payload, _ = json.Marshal(v)
+		ans, err := events.Accept(ctx, s, []events.Event{bad}, ts.Now())
+		if err != nil || ans.OK || ans.Repeated != 0 || len(ans.Results) != 1 || ans.Results[0].Conflict == "" {
+			t.Fatalf("expected conflict for %s: %+v %v", field, ans, err)
+		}
+	}
+	for _, id := range []string{"", "0", "unknown", "-5"} {
+		original.SenderID = id
+		retry.SenderID = id
+		if samePost(event(original), event(retry)) {
+			t.Fatalf("accepted unverified sender %q", id)
+		}
+	}
+}
