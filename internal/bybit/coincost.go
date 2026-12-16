@@ -42,6 +42,7 @@ type CoinOutflow struct {
 	Journal bool         `json:"journal"`
 	CostUSD string       `json:"cost"`
 	t       time.Time
+	book    money.Micros // through this Funding row, before cost corrections
 }
 
 // CoinCost is a coin account at the price the coin was bought for.
@@ -121,6 +122,9 @@ type coinRow struct {
 	id, at, typ   string
 	t             time.Time
 	signed, after float64
+	movementAt    time.Time
+	journal       bool
+	value         money.Micros
 }
 
 func parseQty(raw json.RawMessage) (float64, error) {
@@ -164,26 +168,34 @@ func coinRows(ctx context.Context, q ledger.Querier, coin string) ([]coinRow, er
 	return out, rows.Err()
 }
 
-// movementOf finds the deposit or withdrawal of a Funding row: the same coin within 2 s, the same quantity
+// movementOf finds the closest unused deposit or withdrawal: the same coin within 2 s, the same quantity
 // (a withdrawal's row is its amount and the network fee).
-func movementOf(ctx context.Context, q ledger.Querier, kind, coin string, r coinRow) (int64, bool, error) {
+func movementOf(ctx context.Context, q ledger.Querier, kind, coin string, r coinRow, used map[int64]bool) (int64, time.Time, error) {
 	rows, err := q.QueryContext(ctx, `SELECT id, payload FROM events WHERE source = 'bybit' AND kind = ? AND json_extract(payload, '$.coin') = ?
-		AND occurred_at BETWEEN ? AND ?`, kind, coin, ts.Format(r.t.Add(-3*time.Second)), ts.Format(r.t.Add(3*time.Second)))
+		AND occurred_at BETWEEN ? AND ? ORDER BY id`, kind, coin, ts.Format(r.t.Add(-3*time.Second)), ts.Format(r.t.Add(3*time.Second)))
 	if err != nil {
-		return 0, false, err
+		return 0, time.Time{}, err
 	}
 	defer rows.Close()
+	var best int64
+	var when time.Time
+	gap := 2 * time.Second
 	for rows.Next() {
 		var id int64
 		var payload string
 		if err := rows.Scan(&id, &payload); err != nil {
-			return 0, false, err
+			return 0, time.Time{}, err
+		}
+		if used[id] {
+			continue
 		}
 		var m Movement
 		if err := json.Unmarshal([]byte(payload), &m); err != nil {
-			return 0, false, fmt.Errorf("событие %d: %w", id, err)
+			return 0, time.Time{}, fmt.Errorf("событие %d: %w", id, err)
 		}
-		if d := m.TimeMs - r.t.UnixMilli(); d > 2000 || d < -2000 {
+		at := time.UnixMilli(m.TimeMs)
+		d := at.Sub(r.t).Abs()
+		if d > gap || (d == gap && best != 0) {
 			continue
 		}
 		amount, err := strconv.ParseFloat(m.Amount, 64)
@@ -192,37 +204,98 @@ func movementOf(ctx context.Context, q ledger.Querier, kind, coin string, r coin
 		}
 		fee, _ := strconv.ParseFloat(m.Fee, 64)
 		if want := math.Abs(r.signed); math.Abs(amount-want) < coinEps || math.Abs(amount+fee-want) < coinEps {
-			return id, true, nil
+			best, when, gap = id, at, d
 		}
 	}
-	return 0, false, rows.Err()
+	return best, when, rows.Err()
 }
 
-// journaled says whether an event has its journal rows, and what they put on the account.
-func journaled(ctx context.Context, q ledger.Querier, event int64, account string) (bool, money.Micros, error) {
+// eventEntries keeps every version and reversal of the linked documents. A document can exist
+// without a line on this account, so the journal flag is independent of the amounts.
+func eventEntries(ctx context.Context, q ledger.Querier, event int64, account string) (bool, map[int64]money.Micros, error) {
 	var n int
 	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM event_links WHERE event_id = ? AND document_num IS NOT NULL`, event).Scan(&n); err != nil {
-		return false, 0, err
+		return false, nil, err
 	}
-	var v int64
-	err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(l.amount), 0) FROM lines l JOIN entries e ON e.id = l.entry_id JOIN documents d ON d.id = e.document_id
-		WHERE l.account = ? AND d.num IN (SELECT document_num FROM event_links WHERE event_id = ? AND document_num IS NOT NULL)`, account, event).Scan(&v)
-	return n > 0, money.Micros(v), err
+	if n == 0 {
+		return false, nil, nil
+	}
+	rows, err := q.QueryContext(ctx, `SELECT e.id, SUM(l.amount) FROM lines l JOIN entries e ON e.id = l.entry_id JOIN documents d ON d.id = e.document_id
+		WHERE l.account = ? AND d.num IN (SELECT document_num FROM event_links WHERE event_id = ? AND document_num IS NOT NULL)
+		GROUP BY e.id`, account, event)
+	if err != nil {
+		return false, nil, err
+	}
+	defer rows.Close()
+	entries := make(map[int64]money.Micros)
+	for rows.Next() {
+		var id, amount int64
+		if err := rows.Scan(&id, &amount); err != nil {
+			return false, nil, err
+		}
+		entries[id] = money.Micros(amount)
+	}
+	return true, entries, rows.Err()
+}
+
+// Bind before taking the opening balance: even a later Funding row may have moved
+// a few milliseconds before the first. A shared entry (-1) keeps its own moment.
+func (c *CoinCost) bindMovements(ctx context.Context, q ledger.Querier, rows []coinRow) (map[int64]int, error) {
+	used := make(map[int64]bool)
+	bound := make(map[int64]int)
+	for i := range rows {
+		r := &rows[i]
+		var kind string
+		switch {
+		case r.typ == "Deposit" && r.signed > 0:
+			kind = "deposit"
+		case r.typ == "Withdraw" && r.signed < 0:
+			kind = "withdrawal"
+		default:
+			continue
+		}
+		id, when, err := movementOf(ctx, q, kind, c.Coin, *r, used)
+		if err != nil {
+			return nil, err
+		}
+		if id == 0 {
+			continue
+		}
+		used[id] = true
+		has, entries, err := eventEntries(ctx, q, id, c.Account)
+		if err != nil {
+			return nil, err
+		}
+		r.movementAt, r.journal = when, has
+		for entry, amount := range entries {
+			r.value += amount
+			if _, seen := bound[entry]; seen {
+				bound[entry] = -1
+			} else {
+				bound[entry] = i
+			}
+		}
+	}
+	return bound, nil
 }
 
 func ownCorrection(l ledger.TimedLine) bool {
 	return strings.HasPrefix(l.SourceKey, coinCostKey) || strings.HasPrefix(l.Reverses, coinCostKey)
 }
 
-// bookBy is the account at moment t without the cost corrections; strict leaves out what moved at t itself.
-func bookBy(lines []ledger.TimedLine, t time.Time, strict bool) money.Micros {
+// bookBy cuts the book just before the log (pos = -1) or through row pos. Only
+// lines timed by the matched movement follow Funding order instead of wall time.
+func bookBy(lines []ledger.TimedLine, rows []coinRow, bound map[int64]int, pos int) money.Micros {
+	t := rows[max(pos, 0)].t
 	var sum money.Micros
 	for _, l := range lines {
 		if ownCorrection(l) {
 			continue
 		}
 		in := l.By(t)
-		if strict {
+		if i, ok := bound[l.Entry]; ok && i >= 0 && l.At.Equal(rows[i].movementAt) {
+			in = i <= pos
+		} else if pos < 0 {
 			in = (!l.At.IsZero() && l.At.Before(t)) || (l.At.IsZero() && l.Day < ts.Date(t))
 		}
 		if in {
@@ -302,9 +375,12 @@ func (c *CoinCost) walk(ctx context.Context, q ledger.Querier, rows []coinRow, l
 		c.Cost = c.Book
 		return nil
 	}
-	// What the coin held before the log starts stands at the books of that moment.
-	cost := bookBy(lines, rows[0].t, true)
-	for _, r := range rows {
+	bound, err := c.bindMovements(ctx, q, rows)
+	if err != nil {
+		return err
+	}
+	cost := bookBy(lines, rows, bound, -1)
+	for i, r := range rows {
 		if math.IsNaN(r.after) {
 			c.Unknown = fmt.Sprintf("строка Funding %s без остатка после неё", r.id)
 			return nil
@@ -330,34 +406,18 @@ func (c *CoinCost) walk(ctx context.Context, q ledger.Querier, rows []coinRow, l
 				cost -= share()
 			}
 		case r.typ == "Deposit" && r.signed > 0:
-			id, ok, err := movementOf(ctx, q, "deposit", c.Coin, r)
-			if err != nil {
-				return err
-			}
-			if !ok {
+			if r.movementAt.IsZero() {
 				c.Unknown = fmt.Sprintf("депозит %s %s без события", r.at, c.Coin)
 				return nil
 			}
-			has, value, err := journaled(ctx, q, id, c.Account)
-			if err != nil {
-				return err
-			}
-			if !has {
+			if !r.journal {
 				c.Unknown = fmt.Sprintf("депозит %s %s без строки журнала", r.at, c.Coin)
 				return nil
 			}
-			cost += value
+			cost += r.value
 		case r.typ == "Withdraw" && r.signed < 0:
-			o := CoinOutflow{Key: r.id, At: r.at, Qty: -r.signed, Cost: share(), t: r.t}
-			id, ok, err := movementOf(ctx, q, "withdrawal", c.Coin, r)
-			if err != nil {
-				return err
-			}
-			if ok {
-				if o.Journal, _, err = journaled(ctx, q, id, c.Account); err != nil {
-					return err
-				}
-			}
+			o := CoinOutflow{Key: r.id, At: r.at, Qty: -r.signed, Cost: share(), t: r.t,
+				Journal: r.journal, book: bookBy(lines, rows, bound, i)}
 			cost -= o.Cost
 			o.Left = cost
 			c.Outflows = append(c.Outflows, o)
@@ -419,10 +479,6 @@ func PlanCoinCost(ctx context.Context, q ledger.Querier, from string) (CoinCostP
 			plan.Stopped = append(plan.Stopped, c.Account+": "+c.Unknown)
 			continue
 		}
-		lines, err := ledger.AccountLines(ctx, q, c.Account)
-		if err != nil {
-			return plan, err
-		}
 		var wanted money.Micros
 		for _, o := range c.Outflows {
 			if o.t.Before(start) {
@@ -432,7 +488,7 @@ func PlanCoinCost(ctx context.Context, q ledger.Querier, from string) (CoinCostP
 				plan.Stopped = append(plan.Stopped, fmt.Sprintf("%s: платёж %s без строки журнала, дальше не правлю", c.Account, o.At))
 				break
 			}
-			want := o.Left - bookBy(lines, o.t, false) - wanted
+			want := o.Left - o.book - wanted
 			wanted += want
 			k := CoinCorrection{Key: coinCostKey + o.Key, At: o.At, Account: c.Account, Amount: want.String()}
 			if want != 0 {
