@@ -301,3 +301,35 @@ func TestChargesByAccount(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+func TestCommitmentExpiryInCompute(t *testing.T) {
+	s, ctx := openDB(t)
+	now, _ := ts.Parse("2026-11-04T12:00:00+03:00")
+	post(t, s, ctx, "2026-10-01", line("bybit", "1000"), line("opening", "-1000"))
+	tx, err := s.RW.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := ImportCommitments(ctx, tx, []CommitmentSeed{
+		{Kind: "subscription", Name: "expired", Amount: "80", Period: "month", NextDue: "2026-10-04", Until: "2026-11-03"},
+		{Kind: "subscription", Name: "last day", Amount: "10", Period: "month", NextDue: "2026-10-04", Until: "2026-11-04"},
+		{Kind: "subscription", Name: "ongoing", Amount: "20", Period: "month", NextDue: "2026-10-04"},
+		{Kind: "other", Name: "term only", Amount: "40", Period: "once", Until: "2026-10-20"},
+		{Kind: "other", Name: "overdue", Amount: "100", Period: "once", NextDue: "2026-10-10", Until: "2026-10-15"},
+	}, "test", now); err != nil {
+		t.Fatal(err)
+	}
+	a, err := Compute(ctx, tx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.SoonItems) != 4 || !near(a.CommitmentsSoon, 170) || !near(a.Cushion, 30) || !near(a.FreeNow, 800) {
+		t.Fatalf("soon %+v, total %v, cushion %v, free %v", a.SoonItems, a.CommitmentsSoon, a.Cushion, a.FreeNow)
+	}
+	for _, item := range a.SoonItems {
+		if item.Due != "2026-11-04" {
+			t.Errorf("expected due today: %+v", item)
+		}
+	}
+}

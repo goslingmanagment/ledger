@@ -346,7 +346,7 @@ func Compute(ctx context.Context, q ledger.Querier, now time.Time) (Answer, erro
 	}
 	fixed := 0.0
 	for _, c := range cs {
-		if c.until != "" && c.until < ts.Date(now) {
+		if c.period != "once" && c.until != "" && c.until < ts.Date(now) {
 			continue // ended
 		}
 		if c.kind == "subscription" || c.kind == "contractor" {
