@@ -313,3 +313,106 @@ func TestConvertLegsInNeighbouringSecondsAndPurchase(t *testing.T) {
 		}
 	}
 }
+
+func TestConvertUsesCoinBalanceAfterSale(t *testing.T) {
+	const sale = "2026-11-02T09:00:00+03:00"
+	for _, tc := range []struct {
+		name  string
+		after any
+		want  string
+	}{
+		{"partial from opening", "6", "300"},
+		{"full", "0", "0"},
+		{"numeric zero", 0, "0"},
+		{"missing", nil, "250"},
+		{"empty", "", "250"},
+		{"unknown", "NaN", "250"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := openDB(t)
+			postCoinMovement(t, s, 1, "opening", at(sale).AddDate(0, 0, -1), "10", "500")
+			// A partial log gives a different answer (8 - 4 = 4) from a known balance.
+			addCoinFunding(t, s,
+				FundingRow{ID: "d", Coin: "BTC", Signed: "8", Type: "Deposit", At: "2026-11-01T10:00:00+03:00"},
+				FundingRow{ID: "a", Coin: "USDT", Signed: "220", After: "900", Type: "Convert", At: sale})
+			payload := map[string]any{"coin": "BTC", "type": "Convert", "signed": "-4"}
+			if tc.after != nil {
+				payload["after"] = tc.after
+			}
+			if _, _, err := ledger.AddEvent(ctx, s.RW, ledger.Event{Source: "bybit", SourceID: "funding:b", Kind: "funding",
+				OccurredAt: sale, Payload: payload}, at(sale)); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := PostConverts(ctx, s.RW, at(sale)); err != nil || n != 1 {
+				t.Fatalf("sale posted %d %v", n, err)
+			}
+			if got, err := ledger.Balance(ctx, s.RO, "bybit:btc", "", ""); err != nil || got != money.MustParse(tc.want) {
+				t.Fatalf("book %s, want %s: %v", got, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestConvertSaleBookAtMovementTime(t *testing.T) {
+	s, ctx := openDB(t)
+	const sale = "2026-11-02T09:00:00+03:00"
+	now := at(sale)
+	postCoinMovement(t, s, 1, "opening", now.AddDate(0, 0, -1), "10", "500")
+	postCoinMovement(t, s, 2, "evening", now.Add(10*time.Hour), "8", "400")
+	addCoinFunding(t, s,
+		FundingRow{ID: "coin", Coin: "BTC", Signed: "-4", After: "6", Type: "Convert", At: sale},
+		FundingRow{ID: "1", Coin: "USDT", Signed: "220", After: "900", Type: "Convert", At: sale})
+	check := func(want string) {
+		t.Helper()
+		if n, err := PostConverts(ctx, s.RW, now); err != nil || n != 1 {
+			t.Fatalf("sale posted %d %v", n, err)
+		}
+		if n, err := PostConverts(ctx, s.RW, now); err != nil || n != 0 {
+			t.Fatalf("repeat posted %d %v", n, err)
+		}
+		if got, err := ledger.Balance(ctx, s.RO, "bybit:btc", "", ""); err != nil || got != money.MustParse(want) {
+			t.Fatalf("book %s, want %s: %v", got, want, err)
+		}
+	}
+	adjust := func(key, amount string) {
+		t.Helper()
+		v := money.MustParse(amount)
+		if _, err := ledger.Post(ctx, s.RW, ledger.Entry{EffectiveAt: "2026-11-02T08:00:00+03:00", Kind: "test", Author: "test",
+			SourceKey: key, Lines: []ledger.Line{{Account: "bybit:btc", Amount: v}, {Account: "income:other", Amount: -v}}}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The evening deposit is in the final balance but not in the morning sale.
+	check("700")
+	adjust("bybit:coincost:funding:w", "-20")
+	check("688")
+	// The sale ignores its own key, revisions and reversals, but not a similar key.
+	adjust("bybit:convert:funding:10", "100")
+	check("748")
+}
+
+func TestConvertPurchaseBeforeWithdrawalCorrection(t *testing.T) {
+	s, ctx := openDB(t)
+	f, client := newFake(t)
+	const payment = "2026-09-05T11:00:00+03:00"
+	if _, _, err := StartCoinCost(ctx, s.RW, "2026-09-05", at(payment)); err != nil {
+		t.Fatal(err)
+	}
+	postCoinMovement(t, s, 1, "w", at(payment), "4", "-180")
+	f.funding = []map[string]any{
+		fundingRecord("u", "2026-09-05T10:00:00+03:00", "USDT", "500", "O", "100", "Convert"),
+		fundingRecord("b", "2026-09-05T10:00:00+03:00", "BTC", "10", "I", "10", "Convert"),
+		fundingRecord("w", payment, "BTC", "4", "O", "6", "Withdraw"),
+	}
+	if _, err := collector(s, client, "2026-09-05T12:00:00+03:00").Run(ctx, RunOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ledger.Balance(ctx, s.RO, "bybit:btc", "", ""); err != nil || got != money.MustParse("300") {
+		t.Fatalf("book %s, want 300: %v", got, err)
+	}
+	var correction int64
+	if err := s.RO.QueryRow(`SELECT l.amount FROM lines l JOIN entries e ON e.id=l.entry_id
+		WHERE e.source_key='bybit:coincost:funding:w' AND l.account='bybit:btc'`).Scan(&correction); err != nil || correction != -20_000_000 {
+		t.Fatalf("first correction %d, want -20 USD: %v", correction, err)
+	}
+}

@@ -37,6 +37,7 @@ type convertRow struct {
 	t     time.Time
 	coin  string
 	delta float64
+	after float64 // NaN if an imported row has no balance
 }
 
 // convertPair is a conversion of the Funding log: a coin went out and a stable coin came in (a sale), or
@@ -46,6 +47,7 @@ type convertPair struct {
 	usdt    convertRow // the stable leg (USDT, USDC, …); in a swap the one that went out
 	coin    string
 	qty     float64 // how much of the coin was sold or bought; in a swap how much of the stable coin came in
+	left    float64 // Funding balance of the coin after the conversion
 	buy     bool
 	swap    bool
 	account string // the coin's book account; empty when there is none and the owner decides
@@ -79,6 +81,7 @@ func convertPairs(ctx context.Context, q ledger.Querier) ([]convertPair, error) 
 		var p struct {
 			Coin   string          `json:"coin"`
 			Signed json.RawMessage `json:"signed"`
+			After  json.RawMessage `json:"after"`
 		}
 		if err := json.Unmarshal([]byte(payload), &p); err != nil {
 			rows.Close()
@@ -94,7 +97,11 @@ func convertPairs(ctx context.Context, q ledger.Querier) ([]convertPair, error) 
 			rows.Close()
 			return nil, fmt.Errorf("funding %s: %w", id, err)
 		}
-		legs = append(legs, convertRow{id: id, at: at, t: t, coin: p.Coin, delta: s})
+		after, err := parseQty(p.After)
+		if err != nil {
+			after = math.NaN()
+		}
+		legs = append(legs, convertRow{id: id, at: at, t: t, coin: p.Coin, delta: s, after: after})
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -135,7 +142,7 @@ func convertPairs(ctx context.Context, q ledger.Querier) ([]convertPair, error) 
 		if stable(b.coin) {
 			usdt, coin = b, a
 		}
-		p := convertPair{at: b.at, usdt: usdt, coin: coin.coin, qty: math.Abs(coin.delta), buy: usdt.delta < 0, ids: []string{a.id, b.id}}
+		p := convertPair{at: b.at, usdt: usdt, coin: coin.coin, qty: math.Abs(coin.delta), left: coin.after, buy: usdt.delta < 0, ids: []string{a.id, b.id}}
 		var known int
 		if err := q.QueryRowContext(ctx, `SELECT count(*) FROM accounts WHERE code = ?`, "bybit:"+lower(p.coin)).Scan(&known); err != nil {
 			return nil, err
@@ -194,7 +201,7 @@ func PostConverts(ctx context.Context, q ledger.Querier, now time.Time) (int, er
 		if p.buy {
 			memo, changed = "покупка "+p.coin+" за "+cash+" на Bybit", "сторно: изменилась покупка "+p.coin
 			want = buyLines(p)
-		} else if want, err = convertLines(ctx, q, key, p.at, p.coin, p.account, p.qty, cash, money.FromFloat(p.usdt.delta)); err != nil {
+		} else if want, err = convertLines(ctx, q, key, p); err != nil {
 			return posted, fmt.Errorf("%s: %w", key, err)
 		}
 		active, revisions, err := activeConvert(ctx, q, key)
@@ -243,42 +250,50 @@ func buyLines(p convertPair) []ledger.Line {
 }
 
 // convertLines is what a conversion should post now: nothing when a journal row already counted the USDT.
-func convertLines(ctx context.Context, q ledger.Querier, key, at, coin, account string, sold float64, cash string, got money.Micros) ([]ledger.Line, error) {
+func convertLines(ctx context.Context, q ledger.Querier, key string, p convertPair) ([]ledger.Line, error) {
+	got := money.FromFloat(p.usdt.delta)
 	var journaled int
 	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM v_documents WHERE method LIKE '%Convert USDT%' AND status = 'paid'
-		AND abs(amount_micros - ?) < 20000 AND abs(julianday(date) - julianday(?)) <= 3`, int64(got), at[:10]).Scan(&journaled); err != nil {
+		AND abs(amount_micros - ?) < 20000 AND abs(julianday(date) - julianday(?)) <= 3`, int64(got), p.at[:10]).Scan(&journaled); err != nil {
 		return nil, err
 	}
 	if journaled > 0 {
 		return nil, nil
 	}
-	// The book value before this sale: everything on the account up to it, except this conversion's own entries.
-	var bookAt int64
-	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(l.amount), 0) FROM lines l JOIN entries e ON e.id = l.entry_id
-		LEFT JOIN entries o ON o.id = e.reverses_id
-		WHERE l.account = ? AND e.effective_at <= ?
-		  AND COALESCE(e.source_key, '') <> ? AND COALESCE(e.source_key, '') NOT LIKE ?
-		  AND COALESCE(o.source_key, '') <> ? AND COALESCE(o.source_key, '') NOT LIKE ?`,
-		account, at, key, key+":r%", key, key+":r%").Scan(&bookAt); err != nil {
+	// Keep earlier payment corrections. Only this sale's own entries and reversals go away.
+	t, err := ts.Parse(p.at)
+	if err != nil {
 		return nil, err
 	}
-	book := money.Micros(bookAt)
-	// A part of the coin was sold when some of it stays after the sale, by the Funding log.
-	var left float64
-	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CAST(json_extract(payload, '$.signed') AS REAL)), 0) FROM events
-		WHERE source = 'bybit' AND kind = 'funding' AND json_extract(payload, '$.coin') = ? AND occurred_at <= ?`, coin, at).Scan(&left); err != nil {
+	moved, err := ledger.AccountLines(ctx, q, p.account)
+	if err != nil {
 		return nil, err
+	}
+	own := func(k string) bool { return k == key || strings.HasPrefix(k, key+":r") }
+	var book money.Micros
+	for _, l := range moved {
+		if l.By(t) && !own(l.SourceKey) && !own(l.Reverses) {
+			book += l.Amount
+		}
+	}
+	// The coin balance includes opening holdings outside the log. Zero is a full sale.
+	left := p.left
+	if math.IsNaN(left) {
+		if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CAST(json_extract(payload, '$.signed') AS REAL)), 0) FROM events
+			WHERE source = 'bybit' AND kind = 'funding' AND json_extract(payload, '$.coin') = ? AND occurred_at <= ?`, p.coin, p.at).Scan(&left); err != nil {
+			return nil, err
+		}
 	}
 	cost := book
-	if left > 1e-9 && sold > 0 {
-		cost = money.FromFloat(book.Float() * sold / (left + sold))
+	if left > coinEps && p.qty > 0 {
+		cost = money.FromFloat(book.Float() * p.qty / (left + p.qty))
 	}
-	lines := []ledger.Line{{Account: "bybit", Amount: got, Currency: cash, Memo: "продажа " + coin}}
+	lines := []ledger.Line{{Account: "bybit", Amount: got, Currency: p.usdt.coin, Memo: "продажа " + p.coin}}
 	if cost != 0 {
-		lines = append(lines, ledger.Line{Account: account, Amount: -cost, Memo: "книжная стоимость проданного"})
+		lines = append(lines, ledger.Line{Account: p.account, Amount: -cost, Memo: "книжная стоимость проданного"})
 	}
 	if diff := got - cost; diff != 0 {
-		memo := "разница цены при продаже " + coin
+		memo := "разница цены при продаже " + p.coin
 		if math.Abs(diff.Float()) > got.Float() {
 			memo += " (без книжной стоимости: проверить строку депозита)"
 		}
