@@ -1088,3 +1088,106 @@ func accountBalance(t *testing.T, s *db.Store, acct string) money.Micros {
 	}
 	return v
 }
+
+func TestZeroCardAmountsKeepTheBatch(t *testing.T) {
+	s, ctx := open(t, "live")
+	botEvent(t, s, ctx, 100, "2026-09-10T10:00:00+03:00", KindLoad, "1111", "100", "", "100", nil)
+	botEvent(t, s, ctx, 101, "2026-09-10T10:10:00+03:00", KindLoad, "1111", "0.09", "", "100.09", nil)
+	botEvent(t, s, ctx, 102, "2026-09-10T10:20:00+03:00", KindLoad, "1111", "0", "", "100.09", nil)
+	id := botEvent(t, s, ctx, 103, "2026-09-10T11:00:00+03:00", KindPurchase, "1111", "0", "ServiceA", "99.09", nil)
+	botEvent(t, s, ctx, 104, "2026-09-10T11:10:00+03:00", KindPurchase, "1111", "0.03", "ServiceA", "99.06", nil)
+	rep := process(t, s, ctx, "2026-09-10T12:00:00+03:00")
+	if rep.Applied != 2 || rep.Ignored != 3 || rep.LoadsPosted != 2 || rep.Anchors != 5 || len(rep.Problems) > 0 {
+		t.Fatalf("batch: %+v", rep)
+	}
+	if got, err := ledger.Balance(ctx, s.RO, "card:1111", "", ""); err != nil || got != money.MustParse("100.06") {
+		t.Fatalf("card: %s %v", got, err)
+	}
+	if count(t, s, `SELECT count(*) FROM observations WHERE kind='card_anchor' AND event_id=? AND value=?`, id, int64(money.MustParse("99.09"))) != 1 {
+		t.Fatal("missing balance on the zero purchase")
+	}
+	if p, c := proposal(t, s, "card:103:delta"); p.Status != "open" || len(c.Documents) != 1 || c.Documents[0].Amount != "1.00" {
+		t.Fatalf("delta: %+v %+v", p, c)
+	}
+	if count(t, s, `SELECT count(*) FROM documents`) != 2 || count(t, s, `SELECT count(*) FROM documents WHERE amount_micros=0`) != 0 {
+		t.Fatal("expected only the first load fee and the paid probe")
+	}
+	rep = process(t, s, ctx, "2026-09-10T13:00:00+03:00")
+	if rep.Applied+rep.Ignored+rep.Proposed+rep.LoadsPosted+rep.Versions+rep.Anchors != 0 {
+		t.Fatalf("repeat: %+v", rep)
+	}
+}
+
+func TestZeroFeeLoadWithDeltaCanBeReversed(t *testing.T) {
+	s, ctx := open(t, "live")
+	botEvent(t, s, ctx, 100, "2026-09-10T10:00:00+03:00", KindLoad, "1111", "0.09", "", "0.01", nil)
+	rep := process(t, s, ctx, "2026-09-10T10:05:00+03:00")
+	p, c := proposal(t, s, "card:100")
+	if p.Status != "open" || p.Block != "likely" || len(c.Documents) != 0 || rep.LoadsPosted != 1 || rep.Ignored != 0 {
+		t.Fatalf("load: %+v %+v %+v", p, c, rep)
+	}
+	if d, _ := proposal(t, s, "card:100:delta"); d.Status != "open" {
+		t.Fatalf("delta: %+v", d)
+	}
+	if _, err := brief.DecideProposal(ctx, s.RW, p.ID, brief.Decision{Kind: brief.Personal}, "alice", at("2026-09-10T10:10:00+03:00")); err != nil {
+		t.Fatal(err)
+	}
+	rep = process(t, s, ctx, "2026-09-10T10:15:00+03:00")
+	if rep.LoadsReversed != 1 || count(t, s, `SELECT count(*) FROM documents`) != 0 {
+		t.Fatalf("personal: %+v", rep)
+	}
+	if got, err := ledger.Balance(ctx, s.RO, walletAccount, "", ""); err != nil || got != 0 {
+		t.Fatalf("wallet: %s %v", got, err)
+	}
+}
+
+func TestNonpositivePurchasePreservesManualDecision(t *testing.T) {
+	s, ctx := open(t, "shadow")
+	now := at("2026-09-10T11:00:00+03:00")
+	seed := func(msg int64, when, amount string) brief.Proposal {
+		t.Helper()
+		id := botEvent(t, s, ctx, msg, when, KindPurchase, "1111", amount, "ServiceA", "10", nil)
+		key := fmt.Sprintf("card:%d", msg)
+		p, _, err := brief.Upsert(ctx, s.RW, brief.Input{Key: key, Kind: KindCardPurchase, Block: "unknown", Summary: "test",
+			Author: "test", Content: cardContent{Key: key, EventID: id, Amount: amount}}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	manual := seed(100, "2026-09-10T10:00:00+03:00", "0")
+	stale := seed(101, "2026-09-10T10:10:00+03:00", "-1")
+	if _, err := brief.DecideProposal(ctx, s.RW, manual.ID, brief.Decision{Kind: brief.Personal}, "alice", now); err != nil {
+		t.Fatal(err)
+	}
+	rep := process(t, s, ctx, "2026-09-10T12:00:00+03:00")
+	if rep.Anchors != 2 || rep.Ignored != 1 || rep.Superseded != 1 {
+		t.Fatalf("pass: %+v", rep)
+	}
+	if p, _ := proposal(t, s, manual.Key); p.ID != manual.ID || p.Status != "open" || p.Decision != brief.Personal || p.DecidedBy != "alice" {
+		t.Fatalf("shadow decision changed: %+v", p)
+	}
+	if p, _ := proposal(t, s, stale.Key); p.ID != stale.ID || p.Status != "superseded" || p.Decision != brief.DecisionChain {
+		t.Fatalf("stale proposal: %+v", p)
+	}
+}
+
+func TestDepositDocumentsWithoutFee(t *testing.T) {
+	for _, net := range []string{"0", "-1"} {
+		if docs, err := depositDocuments(bybit.Movement{}, Event{Extra: map[string]string{"fee": "1", "net": net}}); err == nil || len(docs) != 0 {
+			t.Fatalf("net %s: %+v %v", net, docs, err)
+		}
+	}
+	s, ctx := open(t, "live")
+	w := addWithdrawal(t, s, ctx, "1", "50", "", "TcincinOne", "2026-09-11T10:00:00+03:00")
+	d := deposit(t, s, ctx, 200, "2026-09-11T10:30:00+03:00", "50", "0", "50")
+	rep := process(t, s, ctx, "2026-09-11T11:00:00+03:00")
+	p, c := proposal(t, s, "withdrawal:1")
+	if rep.Applied != 1 || p.Status != "auto" || len(c.Documents) != 1 || c.Documents[0].Type != "transfer" || c.Documents[0].Amount != "50.00" {
+		t.Fatalf("deposit: %+v %+v %+v", rep, p, c)
+	}
+	if count(t, s, `SELECT count(*) FROM documents`) != 1 ||
+		count(t, s, `SELECT count(DISTINCT event_id) FROM event_links WHERE event_id IN (?,?) AND document_num=1`, w, d) != 2 {
+		t.Fatal("expected both events on the transfer")
+	}
+}

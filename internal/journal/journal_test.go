@@ -3,6 +3,7 @@ package journal
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -361,4 +362,27 @@ func TestCorrectSettlesBothDeals(t *testing.T) {
 	// The first share moves to Sep 20, the second from Sep 25 to Sep 10 and back.
 	correct(second, "40", "100")
 	correct("{доля 0}", "0", "60")
+}
+
+func TestCheckRejectsEmptyPostings(t *testing.T) {
+	s, ctx := openDB(t)
+	r := Row{Date: "2026-10-05", Type: "expense", Category: "Комиссии", Counterparty: "studio-a", Model: "—",
+		Amount: "0.00", Currency: "USD", Method: "Кошелёк CinCin", Status: "paid", Note: "card:1"}
+	if err := CheckCells(r); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Check(ctx, s.RW, []Row{r}); !errors.Is(err, ledger.ErrUnbalanced) {
+		t.Fatalf("paid row without lines: %v", err)
+	}
+	for _, status := range []string{"pending", "cancelled"} {
+		r.Status = status
+		if _, entries, err := Check(ctx, s.RW, []Row{r}); err != nil || len(entries[0]) != 0 {
+			t.Fatalf("%s: %+v %v", status, entries, err)
+		}
+	}
+	// A zero cash amount can still post the model's share of a deal.
+	r.Type, r.Category, r.Model, r.Status, r.Note = "income", "Custom", "Alice", "paid", "{сделка: d3; цена 100; доля 40}"
+	if _, entries, err := Check(ctx, s.RW, []Row{r}); err != nil || Effect(entries[0], "payable:alice") != money.MustParse("-40") {
+		t.Fatalf("deal share: %+v %v", entries, err)
+	}
 }
