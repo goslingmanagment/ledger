@@ -297,7 +297,8 @@ func Correct(ctx context.Context, q ledger.Querier, r Row, w Write) (Correction,
 	if r.Num <= 0 {
 		return res, errors.New("исправление без номера строки")
 	}
-	if _, err := ledger.CurrentDocument(ctx, q, r.Num); err != nil {
+	prev, err := ledger.CurrentDocument(ctx, q, r.Num)
+	if err != nil {
 		if err == sql.ErrNoRows {
 			return res, fmt.Errorf("строки #%d нет", r.Num)
 		}
@@ -325,7 +326,7 @@ func Correct(ctx context.Context, q ledger.Querier, r Row, w Write) (Correction,
 		return res, err
 	}
 	res.Posted = len(entries[0])
-	return res, settleDeals(ctx, q, checked, w)
+	return res, settleDeals(ctx, q, []Row{rowFromDoc(prev), checked[0]}, w)
 }
 
 // RowFromDocument is the journal row of a stored document.
