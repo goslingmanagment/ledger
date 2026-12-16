@@ -101,3 +101,127 @@ func TestCoinCostAtAveragePrice(t *testing.T) {
 		t.Fatalf("a payment without its row: %+v %v", plan, err)
 	}
 }
+
+func addCoinFunding(t *testing.T, s *db.Store, rows ...FundingRow) {
+	t.Helper()
+	for _, r := range rows {
+		if _, _, err := ledger.AddEvent(t.Context(), s.RW, r.Event(), at(r.At)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A day-dated row takes its moment from the linked movement, down to milliseconds.
+func postCoinMovement(t *testing.T, s *db.Store, num int, key string, when time.Time, qty, value string) {
+	t.Helper()
+	ctx := t.Context()
+	v := money.MustParse(value)
+	kind, typ, other := "deposit", "income", "income:custom"
+	if v < 0 {
+		kind, typ, other = "withdrawal", "expense", "expense:other"
+	}
+	m := Movement{Key: kind + ":" + key, Kind: kind, Direction: typ, Coin: "BTC", Amount: qty,
+		TimeMs: when.UnixMilli(), At: ts.FormatMilli(when), Date: ts.Date(when)}
+	id := addEvent(t, s, ctx, m)
+	d, _, err := ledger.PutDocument(ctx, s.RW, ledger.Document{Num: num, Date: m.Date, Type: typ, Category: "Custom",
+		Counterparty: "alice", Model: "—", Amount: strings.TrimPrefix(value, "-"), Currency: "USD", Method: "BTC (Bybit)",
+		Status: "paid", Note: m.Key, Author: "test", Origin: "test"}, when)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Post(ctx, s.RW, ledger.Entry{EffectiveAt: m.Date, Kind: "document", Author: "test", DocumentID: d.ID,
+		Lines: []ledger.Line{{Account: "bybit:btc", Amount: v}, {Account: other, Amount: -v}}}, when); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AddLink(ctx, s.RW, Link{EventID: id, DocumentNum: num, How: "note_key", Decision: "recorded"}, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCoinCostFirstMovement(t *testing.T) {
+	const start = "2026-11-02T00:00:00+03:00"
+	early := at(start).Add(-450 * time.Millisecond)
+	t.Run("deposit", func(t *testing.T) {
+		s, ctx := openDB(t)
+		addCoinFunding(t, s, FundingRow{ID: "d", Coin: "BTC", Signed: "10", After: "10", Type: "Deposit", At: start})
+		postCoinMovement(t, s, 1, "d", early, "10", "500")
+		costs, err := CoinCosts(ctx, s.RO)
+		if err != nil || len(costs) != 1 || costs[0].Unknown != "" || costs[0].Cost != money.MustParse("500") {
+			t.Fatalf("first deposit: %+v %v", costs, err)
+		}
+	})
+	t.Run("withdrawal", func(t *testing.T) {
+		s, ctx := openDB(t)
+		postCoinMovement(t, s, 1, "opening", early.Add(-time.Hour), "10", "500")
+		addCoinFunding(t, s, FundingRow{ID: "w", Coin: "BTC", Signed: "-4", After: "6", Type: "Withdraw", At: start})
+		postCoinMovement(t, s, 2, "w", early, "4", "-180")
+		plan, err := PlanCoinCost(ctx, s.RO, "2026-11-02")
+		if err != nil || len(plan.Corrections) != 1 || plan.Corrections[0].Amount != "-20.00" || plan.Coins[0].Cost != money.MustParse("300") {
+			t.Fatalf("first withdrawal: %+v %v", plan, err)
+		}
+	})
+}
+
+func TestCoinCostAdjacentMovements(t *testing.T) {
+	s, ctx := openDB(t)
+	const start = "2026-11-02T12:00:00+03:00"
+	now := at(start)
+	postCoinMovement(t, s, 1, "opening", now.Add(-time.Hour), "10", "500")
+	addCoinFunding(t, s,
+		FundingRow{ID: "w1", Coin: "BTC", Signed: "-4", After: "6", Type: "Withdraw", At: start},
+		FundingRow{ID: "w2", Coin: "BTC", Signed: "-4", After: "2", Type: "Withdraw", At: ts.Format(now.Add(time.Second))})
+	// Both rows are closest to "first". Insert the other candidate first.
+	postCoinMovement(t, s, 2, "second", now.Add(-600*time.Millisecond), "4", "-170")
+	postCoinMovement(t, s, 3, "first", now.Add(450*time.Millisecond), "4", "-180")
+	// This unrelated deposit precedes the movement but follows its Funding second.
+	postCoinMovement(t, s, 4, "other", now.Add(200*time.Millisecond), "1", "25")
+	plan, err := PlanCoinCost(ctx, s.RO, "2026-11-02")
+	if err != nil || len(plan.Corrections) != 2 || plan.Corrections[0].Amount != "-20.00" || plan.Corrections[1].Amount != "-55.00" {
+		t.Fatalf("adjacent payments: %+v %v", plan, err)
+	}
+}
+
+func TestCoinCostFundingOrder(t *testing.T) {
+	s, ctx := openDB(t)
+	const start = "2026-11-02T12:00:00+03:00"
+	now := at(start)
+	postCoinMovement(t, s, 1, "opening", now.Add(-time.Hour), "10", "500")
+	addCoinFunding(t, s,
+		FundingRow{ID: "w1", Coin: "BTC", Signed: "-4", After: "6", Type: "Withdraw", At: start},
+		FundingRow{ID: "w2", Coin: "BTC", Signed: "-3", After: "3", Type: "Withdraw", At: ts.Format(now.Add(time.Second))})
+	// The second event precedes the cutoff and the first follows both Funding rows.
+	postCoinMovement(t, s, 2, "first", now.Add(1500*time.Millisecond), "4", "-180")
+	postCoinMovement(t, s, 3, "second", now.Add(-100*time.Millisecond), "3", "-140")
+	plan, n, err := StartCoinCost(ctx, s.RW, "2026-11-02", now)
+	if err != nil || n != 2 || len(plan.Corrections) != 2 || plan.Corrections[0].Amount != "-20.00" || plan.Corrections[1].Amount != "-10.00" {
+		t.Fatalf("funding order: %+v %v", plan, err)
+	}
+	if got, err := ledger.Balance(ctx, s.RO, "bybit:btc", "", ""); err != nil || got != money.MustParse("150") {
+		t.Fatalf("final book: %s %v", got, err)
+	}
+	if n, err := PostCoinCost(ctx, s.RW, now); err != nil || n != 0 {
+		t.Fatalf("repeat posted %d %v", n, err)
+	}
+}
+
+func TestCoinCostSharedEntryKeepsItsMoment(t *testing.T) {
+	s, ctx := openDB(t)
+	const start = "2026-11-02T12:00:00+03:00"
+	now := at(start)
+	postCoinMovement(t, s, 1, "opening", now.Add(-time.Hour), "10", "500")
+	addCoinFunding(t, s,
+		FundingRow{ID: "w1", Coin: "BTC", Signed: "-4", After: "6", Type: "Withdraw", At: start},
+		FundingRow{ID: "w2", Coin: "BTC", Signed: "-3", After: "3", Type: "Withdraw", At: ts.Format(now.Add(time.Second))})
+	postCoinMovement(t, s, 2, "first", now.Add(500*time.Millisecond), "4", "-320")
+	second := now.Add(1500 * time.Millisecond)
+	id := addEvent(t, s, ctx, Movement{Key: "withdrawal:second", Kind: "withdrawal", Direction: "expense", Coin: "BTC",
+		TimeMs: second.UnixMilli(), At: ts.FormatMilli(second), Date: ts.Date(second), Amount: "3"})
+	if _, err := AddLink(ctx, s.RW, Link{EventID: id, DocumentNum: 2, How: "note_key", Decision: "recorded"}, now); err != nil {
+		t.Fatal(err)
+	}
+	// The shared document's latest movement is after both cutoffs.
+	plan, err := PlanCoinCost(ctx, s.RO, "2026-11-02")
+	if err != nil || len(plan.Corrections) != 2 || plan.Corrections[0].Amount != "-200.00" || plan.Corrections[1].Amount != "-150.00" {
+		t.Fatalf("shared entry: %+v %v", plan, err)
+	}
+}
