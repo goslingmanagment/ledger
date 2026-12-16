@@ -214,7 +214,14 @@ func TestThePayoutsMonthOpensOnlyToThePayoutsScope(t *testing.T) {
 		code == http.StatusUnauthorized {
 		t.Errorf("read key on the full card: %d", code)
 	}
-	if code := status(hub.Do(ctx, http.MethodGet, "/v1/month/2026-11", nil, nil)); code != http.StatusForbidden {
-		t.Errorf("payouts key on the full card: %d, want 403", code)
+	for _, r := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/month/2026-11"},
+		{http.MethodGet, "/v1/months"},
+		{http.MethodGet, "/v1/month-brief"},
+		{http.MethodPost, "/v1/month/2026-11/close"},
+	} {
+		if code := status(hub.Do(ctx, r.method, r.path, nil, nil)); code != http.StatusForbidden {
+			t.Errorf("payouts key on %s %s: %d, want 403", r.method, r.path, code)
+		}
 	}
 }
