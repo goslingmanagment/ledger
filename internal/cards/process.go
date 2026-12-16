@@ -402,7 +402,7 @@ func (p *pass) load(s Step) error {
 	if err := p.anchor("card_anchor", "card:"+s.Card, after, s.Event); err != nil {
 		return err
 	}
-	if date(s.Event) >= p.loadFrom {
+	if amount > 0 && date(s.Event) >= p.loadFrom {
 		if err := p.bookLoad(s.Event, s.Card, amount); err != nil {
 			return err
 		}
@@ -412,16 +412,22 @@ func (p *pass) load(s Step) error {
 		return nil
 	}
 	fee, gross := loadFee(amount, p.feePermille)
+	if fee == 0 && !s.HasDelta {
+		return p.ignore(s.Event, "комиссия загрузки по тарифу 0.00: строки журнала нет")
+	}
 	rate := strconv.FormatFloat(float64(p.feePermille)/10, 'f', -1, 64)
-	keep := strconv.FormatFloat(float64(1000-p.feePermille)/1000, 'f', -1, 64)
-	note := fmt.Sprintf("%s; комиссия загрузки карты %s, уведомление бота %s MSK. На карту зачислено %s, остаток карты после загрузки %s; с кошелька расчётно %s (%s / %s), %s × %s%% = %s",
-		key, s.Card, when(s.Event), amount, after, gross.Cents(), amount, keep, gross.Cents(), rate, fee.Cents())
-	doc := bybit.SuggestedDocument{Date: date(s.Event), Type: "expense", Category: feeCategory, Counterparty: counterparty, Model: "—", Amount: fee.Cents(),
-		Currency: "USD", Method: walletMethod, Status: "paid", Note: note}
 	summary := fmt.Sprintf("загрузил карту %s на %s USD (зачислено на карту — наблюдение бота); с кошелька расчётно %s, %s%% с него = комиссия %s (%s)",
 		s.Card, s.Amount, gross.Cents(), rate, fee.Cents(), when(s.Event))
 	c := cardContent{Key: key, EventID: s.ID, Date: date(s.Event), At: s.At, LoadedCard: s.Card, Amount: amount.String(), BalanceAfter: after.String(),
-		Gross: gross.Cents(), Fee: fee.Cents(), Documents: []bybit.SuggestedDocument{doc}, Money: &bybit.MoneyCheck{Account: walletAccount, Amount: (-fee).Cents()}}
+		Gross: gross.Cents(), Fee: fee.Cents()}
+	if fee != 0 {
+		keep := strconv.FormatFloat(float64(1000-p.feePermille)/1000, 'f', -1, 64)
+		note := fmt.Sprintf("%s; комиссия загрузки карты %s, уведомление бота %s MSK. На карту зачислено %s, остаток карты после загрузки %s; с кошелька расчётно %s (%s / %s), %s × %s%% = %s",
+			key, s.Card, when(s.Event), amount, after, gross.Cents(), amount, keep, gross.Cents(), rate, fee.Cents())
+		c.Documents = []bybit.SuggestedDocument{{Date: date(s.Event), Type: "expense", Category: feeCategory, Counterparty: counterparty, Model: "—", Amount: fee.Cents(),
+			Currency: "USD", Method: walletMethod, Status: "paid", Note: note}}
+		c.Money = &bybit.MoneyCheck{Account: walletAccount, Amount: (-fee).Cents()}
+	}
 	// A chain that closes on the load is the tariff at work; otherwise it may be no load at all.
 	block := "auto"
 	if s.HasDelta {
@@ -445,6 +451,20 @@ func (p *pass) purchase(s Step) error {
 		return nil
 	}
 	key := fmt.Sprintf("card:%d", s.MsgID)
+	if amount <= 0 {
+		// A shadow decision or a deferral can still be open and have no event link.
+		last, ok, err := brief.LatestProposal(p.ctx, p.q, key)
+		if err != nil {
+			return err
+		}
+		if ok && last.Decision != "" && last.Status != "superseded" {
+			return nil
+		}
+		if err := p.dropProposal(key, "нет положительной суммы покупки"); err != nil {
+			return err
+		}
+		return p.ignore(s.Event, "нет положительной суммы покупки")
+	}
 	merchant := cleanMerchant(s.Merchant)
 	hint := merchantHint(p.rules, s.Merchant, date(s.Event))
 	base := bybit.SuggestedDocument{Date: date(s.Event), Type: "expense", Counterparty: merchant, Model: "—", Amount: amount.String(), Currency: "USD", Method: cardMethod(s.Card), Status: "paid",
@@ -892,6 +912,9 @@ func depositDocuments(m bybit.Movement, d Event) ([]bybit.SuggestedDocument, err
 	if err != nil {
 		return nil, fmt.Errorf("депозит %d: зачислено: %w", d.MsgID, err)
 	}
+	if net <= 0 {
+		return nil, fmt.Errorf("депозит %d: сумма зачисления должна быть положительной, получено %s", d.MsgID, net)
+	}
 	fee, err := amountOf(d.Extra["fee"])
 	if err != nil {
 		return nil, fmt.Errorf("депозит %d: комиссия: %w", d.MsgID, err)
@@ -903,12 +926,15 @@ func depositDocuments(m bybit.Movement, d Event) ([]bybit.SuggestedDocument, err
 		}
 	}
 	card := fmt.Sprintf("card:%d", d.MsgID)
-	return []bybit.SuggestedDocument{
+	docs := []bybit.SuggestedDocument{
 		{Date: m.Date, Type: "transfer", Category: "Внутренний перевод", Counterparty: bybit.CinCinRoute, Model: "—", Amount: net.String(), Currency: "USD", Method: m.Method, Status: "paid",
 			Note: fmt.Sprintf("%s; %s; пополнение кошелька CinCin (заявка %s): с Bybit ушло %s + %s комиссия сети, зачислено %s", m.Key, card, d.Extra["zayavka"], m.Amount, network, net)},
-		{Date: m.Date, Type: "expense", Category: feeCategory, Counterparty: counterparty, Model: "—", Amount: (network + fee).String(), Currency: "USD", Method: m.Method, Status: "paid",
-			Note: fmt.Sprintf("комиссии маршрута %s: %s сеть Bybit + %s депозит CinCin", m.Key, network, fee)},
-	}, nil
+	}
+	if network+fee != 0 {
+		docs = append(docs, bybit.SuggestedDocument{Date: m.Date, Type: "expense", Category: feeCategory, Counterparty: counterparty, Model: "—", Amount: (network + fee).String(), Currency: "USD", Method: m.Method, Status: "paid",
+			Note: fmt.Sprintf("комиссии маршрута %s: %s сеть Bybit + %s депозит CinCin", m.Key, network, fee)})
+	}
+	return docs, nil
 }
 
 // LinkDeposit ties a deposit to a withdrawal by hand, when the agent has evidence the rule cannot see.

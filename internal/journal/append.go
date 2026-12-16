@@ -173,6 +173,23 @@ func Check(ctx context.Context, q ledger.Querier, rows []Row) ([]Row, [][]ledger
 		if err != nil {
 			return nil, nil, fmt.Errorf("#%d: %w", r.Num, err)
 		}
+		// Check the mapped postings before an automatic decision reaches ledger.Post.
+		// Pending and cancelled rows have no entries to check.
+		for _, e := range want {
+			if len(e.Lines) < 2 {
+				return nil, nil, fmt.Errorf("#%d: сумма %s ничего не проводит: %w", r.Num, r.Amount, ledger.ErrUnbalanced)
+			}
+			var sum money.Micros
+			for _, l := range e.Lines {
+				if l.Amount == 0 {
+					return nil, nil, fmt.Errorf("#%d: нулевая строка счёта %s: %w", r.Num, l.Account, ledger.ErrUnbalanced)
+				}
+				sum += l.Amount
+			}
+			if sum != 0 {
+				return nil, nil, fmt.Errorf("#%d: сумма проводки %s: %w", r.Num, sum, ledger.ErrUnbalanced)
+			}
+		}
 		entries = append(entries, want)
 	}
 	return out, entries, nil
@@ -297,7 +314,8 @@ func Correct(ctx context.Context, q ledger.Querier, r Row, w Write) (Correction,
 	if r.Num <= 0 {
 		return res, errors.New("исправление без номера строки")
 	}
-	if _, err := ledger.CurrentDocument(ctx, q, r.Num); err != nil {
+	prev, err := ledger.CurrentDocument(ctx, q, r.Num)
+	if err != nil {
 		if err == sql.ErrNoRows {
 			return res, fmt.Errorf("строки #%d нет", r.Num)
 		}
@@ -325,7 +343,7 @@ func Correct(ctx context.Context, q ledger.Querier, r Row, w Write) (Correction,
 		return res, err
 	}
 	res.Posted = len(entries[0])
-	return res, settleDeals(ctx, q, checked, w)
+	return res, settleDeals(ctx, q, []Row{rowFromDoc(prev), checked[0]}, w)
 }
 
 // RowFromDocument is the journal row of a stored document.

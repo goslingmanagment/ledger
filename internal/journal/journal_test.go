@@ -3,6 +3,7 @@ package journal
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -326,5 +327,62 @@ func TestCoinMethodsAndPlaces(t *testing.T) {
 	if len(es) != 1 || es[0].Kind != "document:opening" || len(es[0].Lines) != 2 ||
 		es[0].Lines[0].Account != "bybit:xyz" || es[0].Lines[0].Amount != v || es[0].Lines[1].Account != "opening" || es[0].Lines[1].Amount != -v {
 		t.Fatalf("a coin's starting balance: %+v", es)
+	}
+}
+
+func TestCorrectSettlesBothDeals(t *testing.T) {
+	s, ctx := openDB(t)
+	if _, err := s.RW.Exec(`INSERT INTO settings(key, value, updated_at) VALUES ('accrual_from', '2026-09-01', 'x'), ('models', 'Alice', 'x')`); err != nil {
+		t.Fatal(err)
+	}
+	w := Write{Author: "test", Origin: "test", Now: time.Date(2026, 10, 1, 12, 0, 0, 0, ts.MSK)}
+	const first = "{сделка: d1; цена 100; доля 60}"
+	const second = "{сделка: d2; цена 100; доля 40}"
+	payment := func(day, note string) Row {
+		return Row{Date: day, Type: "income", Category: "Custom", Counterparty: "bob", Model: "Alice", Amount: "50.00",
+			Currency: "USDT", Method: "USDT TRC-20", Status: "paid", Note: note}
+	}
+	docs, err := Append(ctx, s.RW, []Row{payment("2026-09-10", first), payment("2026-09-20", first), payment("2026-09-25", second)}, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	correct := func(note, early, middle string) {
+		t.Helper()
+		r := payment("2026-09-10", note)
+		r.Num = docs[0].Num
+		if _, err := Correct(ctx, s.RW, r, w); err != nil {
+			t.Fatal(err)
+		}
+		for before, want := range map[string]string{"2026-09-11": early, "2026-09-21": middle, "2026-09-26": "100"} {
+			if got := -bal(t, s, "payable:alice", before); got != money.MustParse(want) {
+				t.Errorf("%s, share before %s: %s, want %s", note, before, got, want)
+			}
+		}
+	}
+	// The first share moves to Sep 20, the second from Sep 25 to Sep 10 and back.
+	correct(second, "40", "100")
+	correct("{доля 0}", "0", "60")
+}
+
+func TestCheckRejectsEmptyPostings(t *testing.T) {
+	s, ctx := openDB(t)
+	r := Row{Date: "2026-10-05", Type: "expense", Category: "Комиссии", Counterparty: "studio-a", Model: "—",
+		Amount: "0.00", Currency: "USD", Method: "Кошелёк CinCin", Status: "paid", Note: "card:1"}
+	if err := CheckCells(r); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Check(ctx, s.RW, []Row{r}); !errors.Is(err, ledger.ErrUnbalanced) {
+		t.Fatalf("paid row without lines: %v", err)
+	}
+	for _, status := range []string{"pending", "cancelled"} {
+		r.Status = status
+		if _, entries, err := Check(ctx, s.RW, []Row{r}); err != nil || len(entries[0]) != 0 {
+			t.Fatalf("%s: %+v %v", status, entries, err)
+		}
+	}
+	// A zero cash amount can still post the model's share of a deal.
+	r.Type, r.Category, r.Model, r.Status, r.Note = "income", "Custom", "Alice", "paid", "{сделка: d3; цена 100; доля 40}"
+	if _, entries, err := Check(ctx, s.RW, []Row{r}); err != nil || Effect(entries[0], "payable:alice") != money.MustParse("-40") {
+		t.Fatalf("deal share: %+v %v", entries, err)
 	}
 }

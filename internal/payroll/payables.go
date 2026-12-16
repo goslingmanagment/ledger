@@ -154,8 +154,32 @@ type CheckReport struct {
 	Pending []PendingChange `json:"pending_changes"`
 }
 
-// Check compares the debts with the sheets. A person with a tab in error or without any tab is not OK:
-// the comparison has nothing to stand on. From the switch to Hub's facts on it compares what the sheet still governs.
+// registryUnpaid sums FIFO remainders only if every open item belongs to the
+// registry tab. Even a small legacy balance still needs its sheet.
+func registryUnpaid(ctx context.Context, q ledger.Querier, person, from, source string) (money.Micros, error) {
+	rows, err := q.QueryContext(ctx, `SELECT kind, date, source, name, unpaid FROM payable_days
+		WHERE person = ? AND unpaid <> 0`, person)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var total money.Micros
+	for rows.Next() {
+		var kind, date, src, name string
+		var unpaid int64
+		if err := rows.Scan(&kind, &date, &src, &name, &unpaid); err != nil {
+			return 0, err
+		}
+		if kind != "day" || unpaid <= 0 || date < from || src != source || name != RegistryTabName(person) {
+			return 0, nil
+		}
+		total += money.Micros(unpaid)
+	}
+	return total, rows.Err()
+}
+
+// Check compares debts with what the sheets still govern. Without a tab,
+// a registry-only balance is checked against the unpaid part of the books.
 func Check(ctx context.Context, q ledger.Querier) (CheckReport, error) {
 	rep := CheckReport{OK: true, People: []PersonCheck{}, Rows: []Unresolved{}, Tabs: []TabProblem{}, Mirror: []MirrorDay{},
 		Unaccrued: []Unaccrued{}, Pending: []PendingChange{}}
@@ -177,7 +201,15 @@ func Check(ctx context.Context, q ledger.Querier) (CheckReport, error) {
 		rep.FactsFrom = after
 	}
 	var mir map[string]*mirrorSums
+	var registryFrom string
 	if after != "" {
+		termsFrom, err := TermsHubFrom(ctx, q)
+		if err != nil {
+			return rep, err
+		}
+		if termsFrom != "" {
+			registryFrom = max(after, termsFrom)
+		}
 		if mir, err = unpaidMirror(ctx, q, after); err != nil {
 			return rep, err
 		}
@@ -208,12 +240,29 @@ func Check(ctx context.Context, q ledger.Querier) (CheckReport, error) {
 			c.ToPay = *p.ToPay
 		}
 		c.Diff = c.Payable - money.FromFloat(c.ToPay) - money.Micros(openClawbacks[p.Person])
-		if m := mir[p.Person]; m != nil {
+		m := mir[p.Person]
+		if m != nil {
 			c.Facts, c.Sheet = m.total()
 			c.Diff += c.Sheet - c.Facts
+		}
+		var unpaid money.Micros
+		if registryFrom != "" && p.Tabs == 0 && c.Sheet == 0 {
+			unpaid, err = registryUnpaid(ctx, q, p.Person, registryFrom, source)
+			if err != nil {
+				return rep, err
+			}
+		}
+		registryOnly := unpaid > 0
+		if registryOnly {
+			c.Diff = c.Payable - money.Micros(openClawbacks[p.Person]) - unpaid
+		} else if m != nil {
 			rep.Mirror = append(rep.Mirror, m.days(p.Person, p.Name)...)
 		}
 		switch {
+		case registryOnly:
+			if c.Diff != 0 {
+				c.OK, c.Reason = false, fmt.Sprintf("долг расходится с неоплаченными днями книг на %s (реестр, вкладки нет)", c.Diff)
+			}
 		case p.Tabs == 0 && c.Payable != 0:
 			c.OK, c.Reason = false, "долг есть, вкладки нет"
 		case p.TabsStatus == "error":
