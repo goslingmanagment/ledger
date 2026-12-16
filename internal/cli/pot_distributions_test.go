@@ -92,7 +92,7 @@ func TestPotsHubFromOffDryRunWritesNothingToDatabase(t *testing.T) {
 		case "empty":
 			fmt.Fprint(w, `{"changes":[],"held":[],"next":"0","more":false,"serverNow":"2026-11-17T10:00:00Z"}`)
 		case "fail":
-			w.WriteHeader(http.StatusBadGateway)
+			w.WriteHeader(http.StatusForbidden)
 		case "posted":
 			fmt.Fprint(w, `{"changes":[{"seq":1,"change":"posted","at":"2026-12-01T10:00:00Z","distribution":{"id":9,"pot":{"code":"demo-pool","name":"Тестовый","modelSlug":"alpha"},"day":"2026-12-01","formula":{"kind":"equal","params":{}},"baseMills":10000,"inflows":[{"transactionId":1,"pageLabel":"page-a","baseMills":10000}],"lines":[{"personCode":"alfa","baseMills":10000}]}}],"held":[],"next":"1","more":false,"serverNow":"2026-12-01T10:00:00Z"}`)
 		}
