@@ -1,10 +1,10 @@
 #!/bin/zsh
 # Рутины ledger в OpenClaw: идемпотентно, по declarationKey. Джобы как код: промпты и условия рядом.
 # Запуск (нужен живой Gateway и ~/.config/ledger/bin/ledger):
-#   LEDGER_TG_CHAT_ID=<чат владельца> deploy/openclaw/install.sh            новые рутины ledger
+#   LEDGER_TG_CHAT_ID=<рабочая личка владельца с Генгаром> deploy/openclaw/install.sh            новые рутины ledger
 #   deploy/openclaw/install.sh --retire-old                                  выключить рутины ledger-sync и month.py
 #   deploy/openclaw/install.sh --restore-old                                 откат: старые включить, новые выключить
-# Агент OpenClaw — LEDGER_OPENCLAW_AGENT (по умолчанию main): шлюз с несколькими агентами без --agent рутину не примет.
+# У Генгара и агент, и Telegram-аккаунт называются chat. Без --account доставка выбирает личного бота по умолчанию.
 set -euo pipefail
 HERE=${0:A:h}
 OLD=(bybit-nightly:v2 bybit-health:v1 bybit-health-flush:v1 month-weekly:v1 month-close:v1)
@@ -40,17 +40,21 @@ case ${1:-} in
   *) echo "неизвестный ключ: $1" >&2; exit 2 ;;
 esac
 
-CHAT_ID=${LEDGER_TG_CHAT_ID:?нужен LEDGER_TG_CHAT_ID: чат владельца с ботом OpenClaw}
+CHAT_ID=${LEDGER_TG_CHAT_ID:?нужен LEDGER_TG_CHAT_ID рабочей лички владельца с Генгаром}
+CHAT_ID=${CHAT_ID#telegram:}
+[[ "$CHAT_ID" == <-> && "$CHAT_ID" != 0* ]] || { echo "нужен положительный ID личного чата" >&2; exit 2; }
+TG_ACCOUNT=chat
+install -d -m 700 "$HOME/.config/ledger/briefs"
 
 install_job() {  # declarationKey, имя, cron, таймаут, файл промпта, файл условия или "", описание
   local decl="$1" name="$2" cron="$3" timeout="$4" prompt="$5" trigger="$6" desc="$7" existing id
   existing=$(job_id "$decl")
   local -a common
   common=(
-    --agent "${LEDGER_OPENCLAW_AGENT:-main}"
+    --agent "${LEDGER_OPENCLAW_AGENT:-chat}"
     --cron "$cron" --tz Europe/Moscow --exact
     --session isolated --wake now
-    --announce --channel telegram --to "$CHAT_ID"
+    --announce --channel telegram --account "$TG_ACCOUNT" --to "$CHAT_ID"
     --timeout-seconds "$timeout"
     --name "$name" --display-name "$name" --description "$desc"
     --message "$(<"$HERE/$prompt")"
@@ -66,7 +70,7 @@ install_job() {  # declarationKey, имя, cron, таймаут, файл про
       python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id") or d.get("job",{}).get("id"))')
   fi
   openclaw cron edit "$id" --enable --failure-alert --failure-alert-mode announce --failure-alert-channel telegram \
-    --failure-alert-to "$CHAT_ID" --failure-alert-after 1 --failure-alert-cooldown 6h >/dev/null
+    --failure-alert-account-id "$TG_ACCOUNT" --failure-alert-to "$CHAT_ID" --failure-alert-after 1 --failure-alert-cooldown 6h >/dev/null
   echo "готово: $name ($id)"
 }
 
