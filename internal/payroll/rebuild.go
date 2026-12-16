@@ -26,7 +26,8 @@ const (
 	salaryRow    = "Чаттер зарплата"
 	suspense     = "suspense:accrual"
 	salary       = "expense:chatter_salary"
-	docsCursor   = "payroll:documents"
+	DocsCursor   = "payroll:documents" // Last journal scan by the payroll rebuild.
+	docsCursor   = DocsCursor
 )
 
 // Report says what a rebuild changed.
@@ -201,8 +202,12 @@ func accrualKey(model, name, date string, n int, source string) string {
 	return fmt.Sprintf("%s:%s/%s:%s#%s", KindAccrual, model, name, date, formatCounter(n, source))
 }
 
-// parseAccrualKey returns "<model>/<name>:<date>", the counter and the source (sheet, facts or reports).
-func parseAccrualKey(key string) (day string, n int, source string, ok bool) {
+func parseAccrualKey(key string) (string, int, string, bool) {
+	return ParseAccrualKey(key)
+}
+
+// ParseAccrualKey returns "<model>/<name>:<date>", the counter and the source (sheet, facts or reports).
+func ParseAccrualKey(key string) (day string, n int, source string, ok bool) {
 	day, ok = strings.CutPrefix(key, KindAccrual+":")
 	if !ok {
 		return "", 0, "", false
@@ -221,8 +226,12 @@ func parseAccrualKey(key string) (day string, n int, source string, ok bool) {
 	return day[:i], n, source, err == nil
 }
 
-// splitDayKey cuts "<model>/<name>:<date>" apart.
-func splitDayKey(day string) (model, name, date string, ok bool) {
+func splitDayKey(day string) (string, string, string, bool) {
+	return SplitDayKey(day)
+}
+
+// SplitDayKey cuts "<model>/<name>:<date>" apart.
+func SplitDayKey(day string) (model, name, date string, ok bool) {
 	if len(day) < 12 || day[len(day)-11] != ':' {
 		return "", "", "", false
 	}

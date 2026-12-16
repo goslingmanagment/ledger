@@ -203,3 +203,55 @@ func TestParsePlans(t *testing.T) {
 		t.Fatal("plan without rows accepted")
 	}
 }
+
+func TestCloseRequiresOnlyThePayrollSourcesUsedInTheMonth(t *testing.T) {
+	s := payrollMonthDB(t, "2026-11-15")
+	monthSheet(t, s)
+	monthExec(t, s, `UPDATE payroll_tabs SET status='error', error='Alice 17.25'`)
+	ctx := t.Context()
+	now := parseT(payrollCut)
+	closeMonth := func(m string) string {
+		t.Helper()
+		tx, err := s.RW.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		_, stops, err := Close(ctx, tx, m, now, 10, now, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(stops, " | ")
+	}
+	check := func(m string, sheet, cursor bool) {
+		t.Helper()
+		stops := closeMonth(m)
+		if strings.Contains(stops, "проверка 6") != sheet || strings.Contains(stops, "таблица выплат Alpha") != sheet || strings.Contains(stops, "payroll:documents") != cursor {
+			t.Fatalf("%s: %q", m, stops)
+		}
+	}
+	check("2026-10", true, false)
+	check("2026-11", true, true)
+	check("2026-12", false, true)
+	monthExec(t, s, `INSERT INTO cursors(name,value,updated_at) VALUES ('payroll:documents','1','2027-01-12T08:59:59+03:00')`)
+	check("2026-12", false, true)
+	monthExec(t, s, `UPDATE cursors SET updated_at='2027-01-12T09:00:00+03:00' WHERE name='payroll:documents'`)
+	if stops := closeMonth("2026-12"); stops != "" {
+		t.Fatalf("fresh payroll blocked: %s", stops)
+	}
+	for _, d := range []string{"2026-11-14", "2026-11-15", "2026-12-02", "2027-01-02"} {
+		monthExec(t, s, `INSERT INTO payroll_pending_changes(person,model,name,date,posted_micros,new_micros,reason,noticed_at)
+			VALUES ('bob','Alpha','Bob',?,10,11,'post_edited',?)`, d, payrollCut)
+	}
+	if stops := closeMonth("2026-11"); !strings.Contains(stops, "#2 bob 2026-11-15") || strings.Contains(stops, "#1 bob") || strings.Contains(stops, "#3 bob") {
+		t.Fatalf("hybrid pending: %s", stops)
+	}
+	if stops := closeMonth("2026-12"); !strings.Contains(stops, "#3 bob 2026-12-02") || strings.Count(stops, "bob") != 1 {
+		t.Fatalf("pending: %s", stops)
+	}
+	monthExec(t, s, `UPDATE settings SET value='' WHERE key='payroll_reports_from';
+		UPDATE settings SET value='2026-11-15' WHERE key='payroll_facts_from'`)
+	if stops := closeMonth("2026-12"); stops != "" {
+		t.Fatalf("facts blocked by a report change: %s", stops)
+	}
+}

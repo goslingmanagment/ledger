@@ -16,6 +16,7 @@ import (
 	"github.com/goslingmanagment/ledger/internal/journal"
 	"github.com/goslingmanagment/ledger/internal/ledger"
 	"github.com/goslingmanagment/ledger/internal/money"
+	"github.com/goslingmanagment/ledger/internal/payroll"
 	"github.com/goslingmanagment/ledger/internal/ts"
 )
 
@@ -153,6 +154,39 @@ func SheetsStale(ctx context.Context, q ledger.Querier, now time.Time) ([]string
 	return out, rows.Err()
 }
 
+// PayrollStale lists missing or stale rebuilds and undecided changes in the ledger part of the month.
+func PayrollStale(ctx context.Context, q ledger.Querier, month, afterFrom, afterSource string, now time.Time) ([]string, error) {
+	var out []string
+	var at string
+	err := q.QueryRowContext(ctx, `SELECT updated_at FROM cursors WHERE name = ?`, payroll.DocsCursor).Scan(&at)
+	switch err {
+	case sql.ErrNoRows:
+		out = append(out, "начисления ledger ещё не пересчитаны ("+payroll.DocsCursor+")")
+	case nil:
+		t, err := ts.Parse(at)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", payroll.DocsCursor, err)
+		}
+		if now.Sub(t) > 3*time.Hour {
+			out = append(out, "начисления ledger пересчитаны более 3 часов назад ("+payroll.DocsCursor+", "+at+")")
+		}
+	default:
+		return nil, err
+	}
+	if afterSource == payroll.SourceReports {
+		changes, err := payroll.OpenChanges(ctx, q, "")
+		if err != nil {
+			return nil, err
+		}
+		for _, ch := range changes {
+			if strings.HasPrefix(ch.Date, month) && ch.Date >= afterFrom {
+				out = append(out, fmt.Sprintf("изменение начисления ждёт решения: #%d %s %s", ch.ID, ch.Person, ch.Date))
+			}
+		}
+	}
+	return out, nil
+}
+
 // Close writes the closing snapshot of a month once, or returns why it cannot be closed.
 func Close(ctx context.Context, tx *sql.Tx, month string, asOf time.Time, ceoRate float64, now time.Time, source string) (*Card, []string, error) {
 	m0, m1, err := ts.MonthStart(month)
@@ -173,7 +207,7 @@ func Close(ctx context.Context, tx *sql.Tx, month string, asOf time.Time, ceoRat
 	if err != nil {
 		return nil, nil, err
 	}
-	tabs, tabsErr, err := LoadTabs(ctx, tx)
+	tabs, tabsErr, err := loadTabs(ctx, tx, cfg.Models, cfg.AfterFrom, cfg.AfterSource, "")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -194,11 +228,20 @@ func Close(ctx context.Context, tx *sql.Tx, month string, asOf time.Time, ceoRat
 	open, openOK := OpenBrief(ctx, tx, month)
 	lost, lostOK := Unrecorded(ctx, tx, month, cv.Ledger)
 	stop := Blockers(res, tot, now, m1, open, openOK, lost, lostOK)
-	stale, err := SheetsStale(ctx, tx, now)
-	if err != nil {
-		return nil, nil, err
+	if cfg.UsesSheets(month) {
+		stale, err := SheetsStale(ctx, tx, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		stop = append(stop, stale...)
 	}
-	stop = append(stop, stale...)
+	if cfg.UsesLedgerPayroll(month) {
+		stale, err := PayrollStale(ctx, tx, month, cfg.AfterFrom, cfg.AfterSource, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		stop = append(stop, stale...)
+	}
 	if len(stop) > 0 {
 		return card, stop, nil
 	}

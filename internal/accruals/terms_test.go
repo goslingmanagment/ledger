@@ -14,6 +14,7 @@ import (
 	"github.com/goslingmanagment/ledger/internal/checks"
 	"github.com/goslingmanagment/ledger/internal/db"
 	"github.com/goslingmanagment/ledger/internal/hub"
+	"github.com/goslingmanagment/ledger/internal/month"
 	"github.com/goslingmanagment/ledger/internal/payroll"
 	"github.com/goslingmanagment/ledger/internal/reports"
 )
@@ -476,6 +477,13 @@ func TestFromTheTermsDayARegistryNewcomerIsAccruedWithoutATab(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("the payouts read has no newcomer: %+v", ans.People)
+	}
+	tabs, _, err := month.LoadTabs(ctx, s.RO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := month.PayrollOf(tabs, "2026-11")["Alpha/"+payroll.RegistryTabName("delta")]["2026-11-11"]; got != 15 {
+		t.Fatalf("newcomer in monthly payroll: %v", got)
 	}
 	if _, err := payroll.LoadMirrorBase(ctx, s.RO, "2026-11-09"); err != nil {
 		t.Fatalf("the sheets mirror's base with a newcomer: %v", err)

@@ -413,7 +413,7 @@ func monthCompare(ctx context.Context, args []string) error {
 		if tabs, err = readTabs(*tabsFile); err != nil {
 			return err
 		}
-	} else if tabs, _, err = month.LoadTabs(ctx, store.RO); err != nil {
+	} else if tabs, _, err = month.LoadTabsAsOf(ctx, store.RO, ts.Format(cutT)); err != nil {
 		return err
 	}
 	over, tabDiffs := month.OverlayPayroll(tabs, s.Payroll, pos[0])

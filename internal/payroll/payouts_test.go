@@ -17,7 +17,6 @@ import (
 	_ "github.com/goslingmanagment/ledger/internal/free" // GET /v1/free
 	"github.com/goslingmanagment/ledger/internal/ledger"
 	"github.com/goslingmanagment/ledger/internal/money"
-	_ "github.com/goslingmanagment/ledger/internal/month" // GET /v1/month/{month}, /v1/months
 	"github.com/goslingmanagment/ledger/internal/server"
 	"github.com/goslingmanagment/ledger/internal/ts"
 )
@@ -203,7 +202,6 @@ func TestPayoutsKeySeesOnlyPayouts(t *testing.T) {
 	}
 	for _, r := range []struct{ method, path string }{
 		{http.MethodPost, "/v1/sql"}, {http.MethodGet, "/v1/schema"}, {http.MethodGet, "/v1/payables"}, {http.MethodGet, "/v1/free"},
-		{http.MethodGet, "/v1/month/2026-09"}, {http.MethodGet, "/v1/months"}, {http.MethodGet, "/v1/month-brief"},
 		{http.MethodGet, "/v1/export/ledger-md"}, {http.MethodPost, "/v1/events"},
 	} {
 		var body any
