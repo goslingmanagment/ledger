@@ -107,8 +107,16 @@ func (c *Card) Render(ceoRate *float64, res []Check, extraNotes []string) string
 		head += " " + col.title + " |"
 		sep += "---:|"
 	}
+	payroll, chatLabel := "таблицы выплат — текущее состояние", "Чаттеры по таблицам"
+	if cfg.UsesLedgerPayroll(c.Month) {
+		payroll, chatLabel = "зарплата по начислениям ledger", "Чаттеры по начислениям ledger"
+		if cfg.UsesSheets(c.Month) {
+			payroll = "зарплата по таблицам до " + cfg.AfterFrom + ", далее по начислениям ledger"
+			chatLabel = "Чаттеры по таблицам и начислениям ledger"
+		}
+	}
 	out = append(out, fmt.Sprintf("# Месяц %s · на %s МСК", c.Month, c.AsOf.In(ts.MSK).Format("2006-01-02 15:04")),
-		fmt.Sprintf("ledger по #%d; хаб и заявки на срез; таблицы выплат — текущее состояние", c.LedgerN), "", head, sep)
+		fmt.Sprintf("ledger по #%d; хаб и заявки на срез; %s", c.LedgerN, payroll), "", head, sep)
 	order := map[string]int{}
 	for i, m := range cfg.Models {
 		order[m] = i
@@ -181,7 +189,7 @@ func (c *Card) Render(ceoRate *float64, res []Check, extraNotes []string) string
 		ex = "нет"
 	}
 	out = append(out, "", "## Расходы", "", "| Статья | Сумма |", "|---|---:|",
-		fmt.Sprintf("| Чаттеры по таблицам (%s) | %s |", strings.Join(chat, ", "), Money(e.Chat.Sum())),
+		fmt.Sprintf("| %s (%s) | %s |", chatLabel, strings.Join(chat, ", "), Money(e.Chat.Sum())),
 		fmt.Sprintf("| Чаттеры сверх таблиц (%s) | %s |", ex, Money(extraSum)))
 	cats := append([]string(nil), e.Cats.Keys...)
 	sort.SliceStable(cats, func(i, j int) bool { return e.Cats.Vals[cats[i]] > e.Cats.Vals[cats[j]] })

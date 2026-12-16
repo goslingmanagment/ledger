@@ -10,6 +10,7 @@ import (
 
 	"github.com/goslingmanagment/ledger/internal/hub"
 	"github.com/goslingmanagment/ledger/internal/journal"
+	"github.com/goslingmanagment/ledger/internal/ledger"
 	"github.com/goslingmanagment/ledger/internal/money"
 	"github.com/goslingmanagment/ledger/internal/ts"
 )
@@ -361,8 +362,11 @@ var owner = map[string]bool{"Owner зарплата": true, "Owner draw": true, 
 func expenses(c Config, month string, rows []journal.Row, tabs []Tab, asOf time.Time) (*Expenses, error) {
 	e := &Expenses{Chat: newOrdered(), Cats: newOrdered()}
 	asDate := ts.Date(asOf)
+	sheets, books := c.UsesSheets(month), c.UsesLedgerPayroll(month)
 	for _, t := range tabs {
-		e.Notes = append(e.Notes, t.Notes...)
+		if sheets {
+			e.Notes = append(e.Notes, t.Notes...)
+		}
 		days := make([]string, 0, len(t.Days))
 		for d := range t.Days {
 			days = append(days, d)
@@ -374,7 +378,13 @@ func expenses(c Config, month string, rows []journal.Row, tabs []Tab, asOf time.
 				worked = append(worked, t.Days[d])
 			}
 		}
+		if t.ledgerOnly && len(worked) == 0 {
+			continue
+		}
 		e.Chat.Add(t.Model, money.PySum(worked))
+	}
+	if books {
+		e.Notes = append(e.Notes, "С "+c.AfterFrom+" зарплата чаттеров учтена по начислениям ledger за дни работы.")
 	}
 	for _, r := range rows {
 		mo := r.Date[:7]
@@ -444,13 +454,31 @@ func expenses(c Config, month string, rows []journal.Row, tabs []Tab, asOf time.
 		if r.Type != "expense" || r.Category != "Чаттер зарплата" || r.Date[:7] != month {
 			continue
 		}
+		var slug string
+		var resolveErr error
+		if books && c.resolvePayee != nil {
+			slug, resolveErr = c.resolvePayee(r.Model, r.Counterparty)
+		}
 		name := r.Counterparty
 		if a, ok := c.TabAliases[name]; ok {
 			name = a
 		}
 		found := false
+		model := r.Model
+		if books {
+			model = c.CanonicalModel(model)
+		}
+		anyModel := !c.HasModel(model)
 		for _, t := range tabs {
-			if t.Name != name || !(t.Model == r.Model || !c.HasModel(r.Model)) {
+			matches := t.Name == name
+			if slug != "" && t.Person != "" {
+				matches = t.Person == slug
+			}
+			sameModel := t.Model == model
+			if books {
+				sameModel = ledger.Slug(t.Model) == ledger.Slug(model)
+			}
+			if !matches || !(sameModel || anyModel) {
 				continue
 			}
 			for _, d := range t.Worked {
@@ -464,10 +492,18 @@ func expenses(c Config, month string, rows []journal.Row, tabs []Tab, asOf time.
 			}
 		}
 		if !found {
-			lost = append(lost, fmt.Sprintf("#%d %s (%s, %s)", r.Num, r.Counterparty, r.Model, r.Date))
+			detail := fmt.Sprintf("#%d %s (%s, %s)", r.Num, r.Counterparty, r.Model, r.Date)
+			if resolveErr != nil {
+				detail += ": " + resolveErr.Error()
+			}
+			lost = append(lost, detail)
 		}
 	}
 	if len(lost) > 0 {
+		if books {
+			return nil, failf("выплаты чаттерам без дней работы за %s–%s (до %s — таблицы, с этой даты — начисления ledger): %s",
+				prev, month, c.AfterFrom, strings.Join(lost, "; "))
+		}
 		return nil, failf("выплаты чаттерам без вкладки с днями работы за %s–%s (работа не посчитана или вкладка датирована не тем годом): %s",
 			prev, month, strings.Join(lost, "; "))
 	}
@@ -677,9 +713,14 @@ func (c *Card) checks(tabsErr string, own bool) []Check {
 		msg5 = joined
 	}
 	out = append(out, Check{5, len(fails) == 0, msg5})
-	if tabsErr != "" {
+	switch {
+	case cfg.UsesSheets(c.Month) && tabsErr != "":
 		out = append(out, Check{6, false, tabsErr})
-	} else {
+	case !cfg.UsesSheets(c.Month):
+		out = append(out, Check{6, true, "выплаты чаттерам подтверждены днями работы по начислениям ledger"})
+	case cfg.UsesLedgerPayroll(c.Month):
+		out = append(out, Check{6, true, "выплаты чаттерам подтверждены днями работы по таблицам и начислениям ledger"})
+	default:
 		out = append(out, Check{6, true, "таблицы выплат разобраны; выплаты чаттерам месяца нашли вкладки"})
 	}
 	return out

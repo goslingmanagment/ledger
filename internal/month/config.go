@@ -13,11 +13,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goslingmanagment/ledger/internal/hub"
 	"github.com/goslingmanagment/ledger/internal/journal"
 	"github.com/goslingmanagment/ledger/internal/ledger"
+	"github.com/goslingmanagment/ledger/internal/payroll"
 	"github.com/goslingmanagment/ledger/internal/ts"
 )
 
@@ -64,6 +66,10 @@ type Config struct {
 	CardNotes  []string // standing remarks of the card, from the optional setting card_notes
 	GuardShare float64  // the owner-salary safeguard: candidate ≤ share × decision figure
 	GuardStep  float64  // the raise the safeguard tests, on top of the current rate
+
+	AfterFrom    string // First work day priced from the books instead of sheets.
+	AfterSource  string
+	resolvePayee func(model, name string) (string, error)
 }
 
 // LoadConfig reads routes, rates, settings and hub exceptions.
@@ -100,8 +106,21 @@ func LoadConfig(ctx context.Context, q ledger.Querier) (Config, error) {
 	if c.FullLedger, err = set.Time("full_ledger_from"); err != nil {
 		return c, err
 	}
-	if c.TabAliases, err = set.Map("tab_aliases"); err != nil {
+	if c.AfterFrom, c.AfterSource, err = payroll.AfterFrom(ctx, q); err != nil {
 		return c, err
+	}
+	// Legacy cards can still match exact tab names. Validate aliases in the resolver
+	// only when a payout needs a person, so a bad registry cannot break earlier cards.
+	c.TabAliases, _ = set.Map("tab_aliases")
+	resolver := sync.OnceValues(func() (*payroll.Resolver, error) {
+		return payroll.NewResolver(ctx, q)
+	})
+	c.resolvePayee = func(model, name string) (string, error) {
+		r, err := resolver()
+		if err != nil {
+			return "", err
+		}
+		return r.Resolve(model, name)
 	}
 	if c.Names, err = set.Map("model_names"); err != nil {
 		return c, err
@@ -203,6 +222,31 @@ func (c Config) LagOf(model string) int {
 	return 0
 }
 
+// UsesSheets reports whether any work day in month is priced from sheets.
+func (c Config) UsesSheets(month string) bool {
+	return c.AfterFrom == "" || month+"-01" < c.AfterFrom
+}
+
+// UsesLedgerPayroll reports whether any work day in month is priced from the books.
+func (c Config) UsesLedgerPayroll(month string) bool {
+	if c.AfterFrom == "" {
+		return false
+	}
+	_, end, err := ts.MonthStart(month)
+	return err == nil && ts.Date(end) > c.AfterFrom
+}
+
+// CanonicalModel returns the spelling used by the card, if configured.
+func (c Config) CanonicalModel(model string) string {
+	slug := ledger.Slug(model)
+	for _, m := range c.Models {
+		if ledger.Slug(m) == slug {
+			return m
+		}
+	}
+	return model
+}
+
 // HasModel says whether the model is one of the routed models.
 func (c Config) HasModel(model string) bool {
 	for _, m := range c.Models {
@@ -230,13 +274,16 @@ func (c Config) RateOf(page string, q *Request) float64 {
 	return rt.Rate
 }
 
-// Tab is a parsed payout sheet tab (days in dollars).
+// Tab holds work days and pay in dollars from a sheet, the books or both.
 type Tab struct {
 	Model  string             `json:"model"`
 	Name   string             `json:"name"`
+	Person string             `json:"person,omitempty"`
 	Days   map[string]float64 `json:"days"`
 	Worked []string           `json:"worked"`
 	Notes  []string           `json:"notes"`
+
+	ledgerOnly bool
 }
 
 // Source supplies the checked facts; the production one reads the hub mirrors.

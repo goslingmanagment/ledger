@@ -48,7 +48,7 @@ func PrepareCover(ctx context.Context, q ledger.Querier, in Inputs) (*Cover, []T
 	}
 	tabs, tabsErr := in.Tabs, in.TabsErr
 	if tabs == nil {
-		if tabs, tabsErr, err = LoadTabs(ctx, q); err != nil {
+		if tabs, tabsErr, err = loadTabs(ctx, q, cfg.Models, cfg.AfterFrom, cfg.AfterSource, in.DocsAsOf); err != nil {
 			return nil, nil, "", err
 		}
 		if tabs == nil {

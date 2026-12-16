@@ -3,54 +3,99 @@ package month
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-// OverlayPayroll returns tabs with a month's days replaced by the closing snapshot's payroll where they
-// differ by more than a cent: the sheets as they stood at the close. differences lists what was replaced.
+// OverlayPayroll restores the month's pay at close. A snapshot groups by model and
+// tab name, so apply each difference once even if two people shared the name.
 func OverlayPayroll(tabs []Tab, payroll map[string]map[string]float64, month string) ([]Tab, []string) {
 	var diffs []string
-	out := make([]Tab, 0, len(tabs))
-	for _, t := range tabs {
+	out := make([]Tab, len(tabs))
+	indices := map[string][]int{}
+	for i, t := range tabs {
 		key := t.Model + "/" + t.Name
+		indices[key] = append(indices[key], i)
+		t.Days = maps.Clone(t.Days)
+		if t.Days == nil {
+			t.Days = map[string]float64{}
+		}
+		t.Worked = slices.Clone(t.Worked)
+		out[i] = t
+	}
+	current := PayrollOf(tabs, month)
+	for key, group := range indices {
 		snap, known := payroll[key]
-		days := map[string]float64{}
-		for d, v := range t.Days {
-			days[d] = v
-		}
-		if !known {
-			for d, v := range t.Days {
-				if d[:7] == month && v != 0 {
-					diffs = append(diffs, fmt.Sprintf("%s %s: %.2f — вкладки не было на закрытии", key, d, v))
-					delete(days, d)
+		restore := func(d string, amount float64) {
+			target := group[0]
+			for _, i := range group {
+				if _, ok := out[i].Days[d]; ok {
+					target = i
+					delete(out[i].Days, d)
 				}
 			}
-		} else {
-			for d, v := range t.Days {
-				if d[:7] != month {
-					continue
-				}
-				if s, ok := snap[d]; !ok && math.Abs(v) > 0.006 {
-					diffs = append(diffs, fmt.Sprintf("%s %s: сейчас %.2f, на закрытии дня не было", key, d, v))
-					delete(days, d)
-				} else if ok && math.Abs(v-s) > 0.006 {
-					diffs = append(diffs, fmt.Sprintf("%s %s: сейчас %.2f, на закрытии %.2f", key, d, v, s))
-					days[d] = s
-				}
-			}
-			for d, s := range snap {
-				if _, ok := t.Days[d]; !ok && math.Abs(s) > 0.006 {
-					diffs = append(diffs, fmt.Sprintf("%s %s: сейчас нет, на закрытии %.2f", key, d, s))
-					days[d] = s
-				}
+			t := &out[target]
+			t.Days[d] = amount
+			if !slices.Contains(t.Worked, d) {
+				t.Worked = append(t.Worked, d)
+				sort.Strings(t.Worked)
 			}
 		}
-		t.Days = days
-		out = append(out, t)
+		for d, v := range current[key] {
+			s, ok := snap[d]
+			switch {
+			case !known && v != 0:
+				diffs = append(diffs, fmt.Sprintf("%s %s: %.2f — вкладки не было на закрытии", key, d, v))
+			case !ok && math.Abs(v) > 0.006:
+				diffs = append(diffs, fmt.Sprintf("%s %s: сейчас %.2f, на закрытии дня не было", key, d, v))
+			case ok && math.Abs(v-s) > 0.006:
+				diffs = append(diffs, fmt.Sprintf("%s %s: сейчас %.2f, на закрытии %.2f", key, d, v, s))
+				restore(d, s)
+				continue
+			default:
+				continue
+			}
+			for _, i := range group {
+				delete(out[i].Days, d)
+			}
+		}
+		for d, s := range snap {
+			if _, ok := current[key][d]; !ok && strings.HasPrefix(d, month+"-") && math.Abs(s) > 0.006 {
+				diffs = append(diffs, fmt.Sprintf("%s %s: сейчас нет, на закрытии %.2f", key, d, s))
+				restore(d, s)
+			}
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(payroll)) {
+		if _, ok := indices[key]; ok {
+			continue
+		}
+		model, name, ok := strings.Cut(key, "/")
+		if !ok {
+			continue
+		}
+		person := ""
+		if slug, ok := strings.CutPrefix(name, "реестр "); ok {
+			person = slug
+		}
+		t := Tab{Model: model, Name: name, Person: person, Days: map[string]float64{}, ledgerOnly: true}
+		for d, v := range payroll[key] {
+			if !strings.HasPrefix(d, month+"-") || v == 0 {
+				continue
+			}
+			t.Days[d] = v
+			t.Worked = append(t.Worked, d)
+			diffs = append(diffs, fmt.Sprintf("%s %s: вкладки сейчас нет, на закрытии %.2f", key, d, v))
+		}
+		if len(t.Worked) > 0 {
+			sort.Strings(t.Worked)
+			out = append(out, t)
+		}
 	}
 	sort.Strings(diffs)
 	return out, diffs
