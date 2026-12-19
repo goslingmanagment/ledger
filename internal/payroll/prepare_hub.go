@@ -49,6 +49,9 @@ func hubFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, card Person
 	if err := hubDecisionFlags(ctx, q, b.Slug, card, hubFrom, periodTo, now, isHubBasis, f); err != nil {
 		return err
 	}
+	if err := hubAuthorshipFlag(ctx, q, b.Slug, winFrom, winTo, f); err != nil {
+		return err
+	}
 	if err := hubDisputedFlags(ctx, q, b.Slug, winFrom, winTo, isHubBasis, f); err != nil {
 		return err
 	}
@@ -66,6 +69,35 @@ func hubFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, card Person
 	}
 	if err := hubClawbackFlags(ctx, q, b, now, f); err != nil {
 		return err
+	}
+	return nil
+}
+
+// These homes carry no shares. Match working pages from the people registry, never access grants.
+func hubAuthorshipFlag(ctx context.Context, q ledger.Querier, slug, from, to string, f *flagger) error {
+	var count, mills int64
+	err := q.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(json_extract(payload,'$.netMills')),0)
+        FROM hub_sale_homes
+        WHERE retracted=0 AND json_extract(payload,'$.home')='unknown'
+          AND json_extract(payload,'$.reason')='authors_pending'
+          AND date(json_extract(payload,'$.occurredAt'), '+3 hours') BETWEEN ? AND ?
+          AND json_extract(payload,'$.pageLabel') IN (
+              SELECT w.value FROM hub_people p, json_each(p.working_pages) w WHERE p.code=?
+          )`, from, to, slug).Scan(&count, &mills)
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		noun, verb := "продаж", "ждут"
+		if count%100 < 11 || count%100 > 14 {
+			switch count % 10 {
+			case 1:
+				noun, verb = "продажа", "ждёт"
+			case 2, 3, 4:
+				noun = "продажи"
+			}
+		}
+		f.add("authors_pending", true, "%d %s на $%s %s проверки авторства", count, noun, money.Micros(mills*1000).Cents(), verb)
 	}
 	return nil
 }
