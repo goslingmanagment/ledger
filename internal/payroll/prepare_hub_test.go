@@ -611,3 +611,20 @@ func TestShadowHubDisputeAndPendingAddDoNotBlock(t *testing.T) {
 		t.Fatal(b.Flags)
 	}
 }
+
+func TestPrepareHubPendingAuthorship(t *testing.T) {
+	s, _ := setupTwoPeopleTabs(t)
+	execSQL(t, s, `INSERT INTO hub_people(hub_id,code,kind,role,state,updated_at,stored_at,working_pages) VALUES
+      (91,'alfa','human','chatter','working','2026-11-18','2026-11-18','["page-1"]'),
+      (92,'bravo','human','chatter','working','2026-11-18','2026-11-18','["page-2"]')`)
+	execSQL(t, s, `INSERT INTO hub_sale_homes(transaction_id,seq,retracted,payload) VALUES
+      (1001,1,0,'{"home":"unknown","reason":"authors_pending","pageLabel":"page-1","netMills":12500,"occurredAt":"2026-11-17T21:00:00Z","shares":[]}'),
+      (1002,2,1,'{"home":"unknown","reason":"authors_pending","pageLabel":"page-1","netMills":1000,"occurredAt":"2026-11-18T21:00:00Z","shares":[]}')`)
+	got := flagsOfKind(prepare(t, s, "alfa", "2026-11-19T10:30:00+03:00"), "authors_pending")
+	if len(got) != 1 || !got[0].Blocker || !strings.Contains(got[0].Text, "$12.50") {
+		t.Fatalf("pending: %+v", got)
+	}
+	if got := flagsOfKind(prepare(t, s, "bravo", "2026-11-19T10:30:00+03:00"), "authors_pending"); len(got) != 0 {
+		t.Fatalf("unrelated page: %+v", got)
+	}
+}

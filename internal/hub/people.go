@@ -30,6 +30,9 @@ type RegistryPerson struct {
 		UserID    *int64  `json:"userId"`
 		ReportTag *string `json:"reportTag"` // the tag of the person's report post, e.g. #alex
 	} `json:"telegram"`
+	WorkingPages []struct {
+		PageLabel string `json:"pageLabel"`
+	} `json:"workingPages"`
 	// Logins are the person's Hub logins; Active — signs in.
 	Logins []struct {
 		UserID int64 `json:"userId"`

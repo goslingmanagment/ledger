@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -212,7 +213,11 @@ func SyncHubTerms(ctx context.Context, store *db.Store, c *hub.Client, now time.
 	}
 	st.Next = cursor
 	var since time.Time
-	if cursor != "" {
+	var needsPages bool
+	if err := store.RO.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM hub_people WHERE working_pages IS NULL)`).Scan(&needsPages); err != nil {
+		return st, err
+	}
+	if cursor != "" && !needsPages {
 		t, err := time.Parse(time.RFC3339Nano, cursor)
 		if err != nil {
 			return st, fmt.Errorf("%s: %q — не время: %w", termsCursor, cursor, err)
@@ -319,19 +324,25 @@ func storeRegistry(ctx context.Context, tx *sql.Tx, ans *hub.PeopleAnswer, now t
 			logins = append(logins, l.UserID)
 		}
 		loginsJSON, _ := json.Marshal(logins)
+		pages := make([]string, 0, len(p.WorkingPages))
+		for _, page := range p.WorkingPages {
+			pages = append(pages, page.PageLabel)
+		}
+		slices.Sort(pages)
+		pagesJSON, _ := json.Marshal(pages)
 		res, err := tx.ExecContext(ctx, `INSERT INTO hub_people(hub_id, code, kind, role, state, left_on, updated_at, stored_at,
-			display_name, logins, telegram_user_id, report_tag) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			display_name, logins, telegram_user_id, report_tag, working_pages) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(hub_id) DO UPDATE SET code = excluded.code, kind = excluded.kind, role = excluded.role, state = excluded.state,
 			  left_on = excluded.left_on, updated_at = excluded.updated_at, stored_at = excluded.stored_at,
 			  display_name = excluded.display_name, logins = excluded.logins, telegram_user_id = excluded.telegram_user_id,
-			  report_tag = excluded.report_tag
+			  report_tag = excluded.report_tag, working_pages = excluded.working_pages
 			WHERE hub_people.code IS NOT excluded.code OR hub_people.kind IS NOT excluded.kind OR hub_people.role IS NOT excluded.role
 			  OR hub_people.state IS NOT excluded.state OR hub_people.left_on IS NOT excluded.left_on
 			  OR hub_people.updated_at IS NOT excluded.updated_at OR hub_people.display_name IS NOT excluded.display_name
 			  OR hub_people.logins IS NOT excluded.logins OR hub_people.telegram_user_id IS NOT excluded.telegram_user_id
-			  OR hub_people.report_tag IS NOT excluded.report_tag`,
+			  OR hub_people.report_tag IS NOT excluded.report_tag OR hub_people.working_pages IS NOT excluded.working_pages`,
 			p.ID, p.Code, p.Kind, p.Role, p.State, p.LeftOn, p.UpdatedAt, at, p.DisplayName, string(loginsJSON), p.Telegram.UserID,
-			p.Telegram.ReportTag)
+			p.Telegram.ReportTag, string(pagesJSON))
 		if err != nil {
 			return "", err
 		}
