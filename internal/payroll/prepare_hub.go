@@ -49,7 +49,12 @@ func hubFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, card Person
 	if err := hubDecisionFlags(ctx, q, b.Slug, card, hubFrom, periodTo, now, isHubBasis, f); err != nil {
 		return err
 	}
-	if err := hubAuthorshipFlag(ctx, q, b.Slug, winFrom, winTo, f); err != nil {
+	// A sale awaiting authorship after the period's last day does not concern the days being paid.
+	authTo := winTo
+	if periodTo != "" {
+		authTo = periodTo
+	}
+	if err := hubAuthorshipFlag(ctx, q, b.Slug, winFrom, authTo, f); err != nil {
 		return err
 	}
 	if err := hubDisputedFlags(ctx, q, b.Slug, winFrom, winTo, isHubBasis, f); err != nil {
@@ -74,6 +79,7 @@ func hubFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, card Person
 }
 
 // These homes carry no shares. Match working pages from the people registry, never access grants.
+// A warning, never a blocker: a shared working page's pending sale may be anyone's, so it must not hold this payout.
 func hubAuthorshipFlag(ctx context.Context, q ledger.Querier, slug, from, to string, f *flagger) error {
 	var count, mills int64
 	err := q.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(json_extract(payload,'$.netMills')),0)
@@ -97,7 +103,7 @@ func hubAuthorshipFlag(ctx context.Context, q ledger.Querier, slug, from, to str
 				noun = "продажи"
 			}
 		}
-		f.add("authors_pending", true, "%d %s на $%s %s проверки авторства", count, noun, money.Micros(mills*1000).Cents(), verb)
+		f.add("authors_pending", false, "%d %s на $%s %s проверки авторства", count, noun, money.Micros(mills*1000).Cents(), verb)
 	}
 	return nil
 }
