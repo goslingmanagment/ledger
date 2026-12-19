@@ -619,10 +619,16 @@ func TestPrepareHubPendingAuthorship(t *testing.T) {
       (92,'bravo','human','chatter','working','2026-11-18','2026-11-18','["page-2"]')`)
 	execSQL(t, s, `INSERT INTO hub_sale_homes(transaction_id,seq,retracted,payload) VALUES
       (1001,1,0,'{"home":"unknown","reason":"authors_pending","pageLabel":"page-1","netMills":12500,"occurredAt":"2026-11-17T21:00:00Z","shares":[]}'),
-      (1002,2,1,'{"home":"unknown","reason":"authors_pending","pageLabel":"page-1","netMills":1000,"occurredAt":"2026-11-18T21:00:00Z","shares":[]}')`)
-	got := flagsOfKind(prepare(t, s, "alfa", "2026-11-19T10:30:00+03:00"), "authors_pending")
-	if len(got) != 1 || !got[0].Blocker || !strings.Contains(got[0].Text, "$12.50") {
-		t.Fatalf("pending: %+v", got)
+      (1002,2,1,'{"home":"unknown","reason":"authors_pending","pageLabel":"page-1","netMills":1000,"occurredAt":"2026-11-18T21:00:00Z","shares":[]}'),
+      (1003,3,0,'{"home":"unknown","reason":"authors_pending","pageLabel":"page-1","netMills":2000,"occurredAt":"2026-11-18T21:00:00Z","shares":[]}')`)
+	b := prepare(t, s, "alfa", "2026-11-19T10:30:00+03:00")
+	if b.Period == nil || b.Period.To != "2026-11-18" {
+		t.Fatalf("alfa's period must end on 18.11, before today: %+v", b.Period)
+	}
+	// 1003 is on 19.11 MSK, after the period: it does not concern the days being paid.
+	got := flagsOfKind(b, "authors_pending")
+	if len(got) != 1 || got[0].Blocker || !strings.Contains(got[0].Text, "1 продажа на $12.50") {
+		t.Fatalf("pending must be one warning within the period: %+v", got)
 	}
 	if got := flagsOfKind(prepare(t, s, "bravo", "2026-11-19T10:30:00+03:00"), "authors_pending"); len(got) != 0 {
 		t.Fatalf("unrelated page: %+v", got)
