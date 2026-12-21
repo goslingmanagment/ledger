@@ -20,7 +20,7 @@ import (
 )
 
 // A paid day does not change by itself (the owner, plan docs/plans/2026-11-10-shift-reports.md, R2 «Заморозка»). Under
-// the reports, when the amount of a day a payout has reached (payable_days.paid > 0) would change, the posted accrual
+// the reports, when the amount of a day protected by loadGuard would change, the posted accrual
 // stays and the change waits in payroll_pending_changes for the owner: apply reverses the day and posts it anew, dismiss
 // closes it with the books as they are. A later change of the same day replaces the open one's new amount.
 
@@ -80,24 +80,33 @@ type guardDay struct {
 
 func (g guardDay) key() string { return g.model + "/" + g.name + ":" + g.date }
 
-// loadGuard reads what the payouts cleared of each day as posted, and the open pending changes.
+// loadGuard protects paid days, except when the only payment is a rounding carry.
+// The same document must have covered the preceding FIFO debt and only part of
+// this one. Separate payments and fully covered days count at any precision.
 func (p *reportPlan) loadGuard(ctx context.Context, q ledger.Querier) error {
 	p.paid, p.open = map[string]money.Micros{}, map[string]PendingChange{}
-	rows, err := q.QueryContext(ctx, `SELECT model, name, date, SUM(paid) FROM payable_days WHERE kind = 'day' AND date >= ?
-		GROUP BY model, name, date`, p.from)
+	rows, err := q.QueryContext(ctx, `SELECT d.model, d.name, d.date, SUM(d.paid), COUNT(prev.seq) = COUNT(*) AS carried
+		FROM payable_days d
+		LEFT JOIN payable_days prev ON prev.person = d.person AND prev.seq = d.seq - 1
+			AND d.unpaid > 0 AND json_array_length(d.paid_by) = 1
+			AND json_extract(prev.paid_by, '$[#-1]') = json_extract(d.paid_by, '$[0]')
+		WHERE d.kind = 'day' AND d.date >= ? AND d.paid > 0
+		GROUP BY d.model, d.name, d.date`, p.from)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
 		var model, name, date string
-		var paid int64
-		if err := rows.Scan(&model, &name, &date, &paid); err != nil {
+		var paid money.Micros
+		var carried bool
+		if err := rows.Scan(&model, &name, &date, &paid, &carried); err != nil {
 			rows.Close()
 			return err
 		}
-		if paid > 0 {
-			p.paid[model+"/"+name+":"+date] = money.Micros(paid)
+		if carried && money.RoundCents(paid) == 0 {
+			continue // Only the guard rounds. The books and FIFO keep every micro.
 		}
+		p.paid[model+"/"+name+":"+date] = paid
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {

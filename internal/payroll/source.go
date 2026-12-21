@@ -213,7 +213,7 @@ type reportPlan struct {
 	waiting   map[string]string
 	markers   []unenteredRow
 	unaccrued []Unaccrued
-	// paid is what the payouts cleared of each day as posted, by "<model>/<name>:<date>" (loadGuard).
+	// paid holds the exact amount cleared on each protected day, by "<model>/<name>:<date>" (loadGuard).
 	paid map[string]money.Micros
 	open map[string]PendingChange // the open pending changes by day
 }
