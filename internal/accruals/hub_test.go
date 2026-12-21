@@ -266,6 +266,52 @@ func TestAPaidDayDoesNotFollowHubsReportByItself(t *testing.T) {
 	}
 }
 
+func TestSecondHubShiftAfterRoundedPayout(t *testing.T) {
+	const day = "2026-11-10"
+	for _, tc := range []struct {
+		name        string
+		priorSales  float64
+		paid        int64
+		separate    bool
+		wantPending int64
+	}{
+		{"rounding carry", 64.98, 4_000, false, 0},
+		{"half cent rounds to even", 64.975, 5_000, false, 0},
+		{"carry rounds to a cent", 64.97, 6_000, false, 1},
+		{"separate partial payment", 65, 4_000, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := reportBook(t)
+			tables(t, s, ctx, map[string]map[string][][]payroll.Cell{
+				"Alpha": {"Альфа": pageTab("2026-11-09", "Page A", 0.2, 0, [7]any{tc.priorSales})},
+			})
+			setReports(t, s, ctx, day)
+			setHub(t, s, ctx, day)
+			pays := []string{payoutRow(1, "2026-11-09", "Альфа", "Alpha", "13.00")}
+			if tc.separate {
+				pays = append(pays, payoutRow(2, day, "Альфа", "Alpha", "0.004"))
+			}
+			importPayouts(t, s, ctx, pays...)
+			handIn(t, s, hubVersion(1, 1, 1, "alfa", day, hubPage{"page-a", 64}))
+			handIn(t, s, hubVersion(2, 2, 1, "alfa", day, hubPage{"page-a", 31}))
+			if rep, err := payroll.Rebuild(ctx, s, reportNow); err != nil || rep.Changed() {
+				t.Fatalf("rebuilding the same day: %+v %v", rep, err)
+			}
+			if got := count(t, s, `SELECT count(*) FROM payroll_pending_changes WHERE state = 'open'`); got != tc.wantPending {
+				t.Fatalf("got %d pending changes, want %d\n%s\n%s", got, tc.wantPending, books(t, s), pendingRows(t, s))
+			}
+			want := int64(12_800_000)
+			if tc.wantPending == 0 {
+				want += 6_200_000
+			}
+			wantDay := fmt.Sprintf("%d %d %d reports", want, tc.paid, want-tc.paid)
+			if dayOf(t, s, "alfa", day) != wantDay || balance(t, s, "alfa") != want-tc.paid {
+				t.Fatalf("unexpected day or balance after the second shift:\n%s", books(t, s))
+			}
+		})
+	}
+}
+
 func TestHubsReportIsABasisOfTheReportsOnly(t *testing.T) {
 	s, ctx := reportBook(t)
 	if err := payroll.SetHubFrom(ctx, s.RW, "2026-11-10", reportNow); err == nil || !strings.Contains(err.Error(), "отчёты смен не начисляют") {
