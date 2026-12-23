@@ -31,6 +31,7 @@ export LEDGER_IMAGE="ledger:$target" LEDGER_BUILD="$target"
 export LEDGER_DEPLOYMENT="${target:0:12}-$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM"
 export LITESTREAM_REPLICA_URL=${LITESTREAM_REPLICA_URL:-file:///data/replica/ledger}
 unset LEDGER_RELEASE_DIR LEDGER_COMPOSE_FILE
+ensure_shared_network
 dc config --quiet
 [[ -z $(dc ps -q app) ]] || { printf 'An app container is running: use deploy.sh.\n' >&2; exit 1; }
 if [[ $build_here == true ]]; then dc_build; resolve_image "$target"; else resolve_image "$target" "$image"; fi

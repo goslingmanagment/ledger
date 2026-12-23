@@ -13,6 +13,7 @@
 | База и реплика | том `ledger_data`: `/data/ledger.db`, реплика Litestream `/data/replica/ledger` |
 | Состояние релизов | `/opt/ledger/deploy/.runtime/current.json`, снимки `releases/<deployment>/` |
 | Порт | `127.0.0.1:3300` → контейнер `:8080`, nginx `deploy/nginx/ledger.conf` |
+| Хаб | сеть Docker `agency-internal`, имя `ledger-app:8080`; сеть создаёт `deploy.sh`, если её нет |
 | Копии на маке | `~/Backups/ledger/<UTC>/ledger.db`, только до и после выпуска (`release.sh`); копии каждые 6 часов (launchd `ru.gosling-agency.ledger-backup`) владелец выключил 17.11.2026, прежние копии удалены |
 
 ## Выпуск

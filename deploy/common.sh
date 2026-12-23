@@ -29,6 +29,10 @@ dc() {
   if [[ -n ${LEDGER_COMPOSE_OVERRIDE:-} ]]; then args+=(-f "$LEDGER_COMPOSE_OVERRIDE"); fi
   docker compose "${args[@]}" "$@"
 }
+# Общая сеть с хабом внешняя для compose: без неё `up` упал бы уже после остановки прежнего контейнера.
+ensure_shared_network() {
+  docker network inspect agency-internal >/dev/null 2>&1 || docker network create agency-internal >/dev/null
+}
 dc_build() { dc -f "$repo/deploy/compose.build.yml" build app; }
 image_id() { docker image inspect --format '{{.Id}}' "$1" 2>/dev/null || printf 'null'; }
 image_revision() {
