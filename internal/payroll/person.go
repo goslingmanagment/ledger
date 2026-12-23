@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/goslingmanagment/ledger/internal/auth"
+	"github.com/goslingmanagment/ledger/internal/hub"
 	"github.com/goslingmanagment/ledger/internal/ledger"
+	"github.com/goslingmanagment/ledger/internal/money"
 	"github.com/goslingmanagment/ledger/internal/server"
 	"github.com/goslingmanagment/ledger/internal/ts"
 )
@@ -93,6 +95,15 @@ type PersonPayout struct {
 	AmountMicros int64  `json:"amountMicros"`
 }
 
+// PersonPotPay is the part of the day's booked earnings from one Workboard pot.
+// It is already in AmountMicros of the day, regardless of how much has been paid.
+type PersonPotPay struct {
+	Date          string `json:"date"`
+	Code          string `json:"code"`
+	Distributions int    `json:"distributions"`
+	AmountMicros  int64  `json:"amountMicros"`
+}
+
 // PersonPayChecks says how fresh the debts are: they are rebuilt every hour on the server.
 type PersonPayChecks struct {
 	Stale         bool    `json:"stale"`
@@ -132,6 +143,7 @@ type PersonPayAnswer struct {
 	OldestUnpaidDate *string            `json:"oldestUnpaidDate"`
 	LastPayout       *PersonPayout      `json:"lastPayout"` // the latest payout ever, null — none yet
 	Days             []PersonDay        `json:"days"`
+	PotPay           []PersonPotPay     `json:"potPay"`      // [] when none booked, null for incomplete pricing evidence
 	Adjustments      []PersonAdjustment `json:"adjustments"` // dated in the window
 	Deductions       []PersonDeduction  `json:"deductions"`  // open deductions/restores and those in the window
 	Payouts          []PersonPayout     `json:"payouts"`     // dated in the window
@@ -182,6 +194,9 @@ func ReadPersonPay(ctx context.Context, db *sql.DB, slug, from, to string, now t
 	if ans.Days, err = personDays(ctx, tx, slug, from, to, p.Days); err != nil {
 		return ans, err
 	}
+	if ans.PotPay, err = bookedPotPay(ctx, tx, slug, from, to); err != nil {
+		return ans, err
+	}
 	if ans.Adjustments, err = personAdjustments(ctx, tx, slug, from, to); err != nil {
 		return ans, err
 	}
@@ -213,6 +228,46 @@ func ReadPersonPay(ctx context.Context, db *sql.DB, slug, from, to string, now t
 		}
 	}
 	return ans, tx.Commit()
+}
+
+// Use the very shares and terms stored with each active posting, as PreparePayout does.
+// The current report may have changed since booking or be held for a decision.
+// No shift fix belongs to a pot. Only earnings leave this read, never the base or rate.
+func bookedPotPay(ctx context.Context, q ledger.Querier, slug, from, to string) ([]PersonPotPay, error) {
+	rows, err := q.QueryContext(ctx, `SELECT day, hub_pots, rate FROM v_booked_report_days
+		WHERE person = ? AND day BETWEEN ? AND ? AND hub_pots <> '[]' ORDER BY day, entry_id`, slug, from, to)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PersonPotPay{}
+	indices := make(map[[2]string]int)
+	for rows.Next() {
+		var date, raw string
+		var rate *float64
+		if err := rows.Scan(&date, &raw, &rate); err != nil {
+			return nil, err
+		}
+		var shares []hub.PotShare
+		if err := json.Unmarshal([]byte(raw), &shares); err != nil {
+			return nil, err
+		}
+		for _, part := range shares {
+			if rate == nil || part.DistributionID <= 0 || part.Pot == "" {
+				return nil, nil
+			}
+			key := [2]string{date, part.Pot}
+			i, ok := indices[key]
+			if !ok {
+				i = len(out)
+				indices[key] = i
+				out = append(out, PersonPotPay{Date: date, Code: part.Pot})
+			}
+			out[i].Distributions++
+			out[i].AmountMicros += money.ShareRate(part.Micros, *rate)
+		}
+	}
+	return out, rows.Err()
 }
 
 // personDays folds the days of the window into one per date and model and puts on each what the payouts paid of it

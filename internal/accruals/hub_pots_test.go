@@ -289,6 +289,35 @@ func TestDismissKeepsBookedReportSaleOutOfDistribution(t *testing.T) {
 	}
 }
 
+func TestPersonPaySplitsBookedPotEarningsFromShiftPay(t *testing.T) {
+	s, ctx := reportWeek(t)
+	setReports(t, s, ctx, cutDay)
+	enablePots(t, s)
+	first := distribution(1, "posted", cutDay, "bravo", 811)
+	second := distribution(2, "posted", cutDay, "bravo", 812)
+	second["distribution"].(map[string]any)["id"] = 74
+	if _, err := readPots(t, s, potPage{since: "0", next: "2", changes: []map[string]any{first, second}}); err != nil {
+		t.Fatal(err)
+	}
+	read := func(person, day string) payroll.PersonPayAnswer {
+		t.Helper()
+		p, err := payroll.ReadPersonPay(ctx, s.RO, person, day, day, reportNow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// Two distributions of 12 at 20%. The day's other sales (50) and shift fix (10) stay outside pot pay.
+	p := read("bravo", cutDay)
+	want := payroll.PersonPotPay{Date: cutDay, Code: "demo-pool", Distributions: 2, AmountMicros: 4_800_000}
+	if p.AccruedMicros != 24_800_000 || !slices.Equal(p.PotPay, []payroll.PersonPotPay{want}) {
+		t.Fatalf("accrued %d, pot contribution %+v", p.AccruedMicros, p.PotPay)
+	}
+	if len(read("alfa", cutDay).PotPay) != 0 || len(read("bravo", "2026-11-11").PotPay) != 0 {
+		t.Fatal("pot earnings escaped the person or day")
+	}
+}
+
 func TestPaidPotChangesAndPartialPrepare(t *testing.T) {
 	for _, payout := range []string{"22.00", "30.00"} {
 		t.Run(payout, func(t *testing.T) {
@@ -316,6 +345,11 @@ func TestPaidPotChangesAndPartialPrepare(t *testing.T) {
 			if err != nil || len(open) != 1 || open[0].Reason != "общак" || open[0].NewMicros != 0 {
 				t.Fatal(open, err)
 			}
+			// A pending reversal does not change the booked share, including on an already paid day.
+			person, err := payroll.ReadPersonPay(ctx, s.RO, "alfa", cutDay, cutDay, reportNow)
+			if err != nil || len(person.PotPay) != 1 || person.PotPay[0].AmountMicros != 30_000_000 {
+				t.Fatal(person.PotPay, err)
+			}
 			if _, err := payroll.DecideChange(ctx, s, open[0].ID, payroll.DecisionDismiss, "owner", "fixture", reportNow); err == nil {
 				t.Fatal("reversal dismissed")
 			}
@@ -327,6 +361,10 @@ func TestPaidPotChangesAndPartialPrepare(t *testing.T) {
 			}
 			if got := cols(t, s, `SELECT count(*) FROM v_booked_report_days WHERE day=?`, cutDay); got != "0" {
 				t.Fatal("reversal not applied", got)
+			}
+			person, err = payroll.ReadPersonPay(ctx, s.RO, "alfa", cutDay, cutDay, reportNow)
+			if err != nil || person.PotPay == nil || len(person.PotPay) != 0 {
+				t.Fatal("reversed earnings still shown", person.PotPay, err)
 			}
 		})
 	}
