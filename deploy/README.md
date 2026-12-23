@@ -57,7 +57,7 @@ bash deploy/compose.sh exec -T app ledger keys create bobr --scope read,propose 
 bash deploy/compose.sh exec -T app ledger keys list
 bash deploy/compose.sh exec -T app ledger keys revoke bobr                   # действует сразу
 bash deploy/compose.sh exec -T app ledger keys create bobr --scope read,propose --replace   # новый вместо прежнего
-bash deploy/compose.sh exec -T app ledger keys create hub-payouts --scope payouts   # серверу хаба: только GET /v1/payouts
+bash deploy/compose.sh exec -T app ledger keys create hub-payouts --scope payouts   # серверу хаба; маршруты — docs/reference/api.md
 ```
 
 Агенту — `~/.config/ledger/credentials` (chmod 600): `LEDGER_URL=https://ledger.gosling-agency.ru` и
@@ -65,21 +65,10 @@ bash deploy/compose.sh exec -T app ledger keys create hub-payouts --scope payout
 Файл по умолчанию держит ключ только на чтение. Задание с большими правами (сборщики мака, `decide`) называет свой файл через
 `LEDGER_CREDENTIALS=<путь>`.
 
-## Начисления из фактов хаба (выпуск 2, L4)
+## Выключатели начислений
 
-Только после «да» владельца по таблице `ledger accruals diff`. На VPS, `cd /opt/ledger`:
-
-```
-bash deploy/compose.sh exec -T app ledger payroll facts-from 2026-11-10   # с этого дня (МСК) дни начисляют факты хаба, раньше — таблицы
-bash deploy/compose.sh exec -T app ledger payroll facts-from              # что стоит
-bash deploy/compose.sh exec -T app ledger payroll facts-from --off        # откат: всё снова из таблиц
-```
-
-Команда пишет `settings.payroll_facts_from` и сама пересобирает факты и долги; откат возвращает книги таблиц до цента
-(начисления из фактов сторнируются, дни таблиц проводятся заново). Дальше таблицы — зеркало: `collect sheets` читает их,
-`ledger health` и `ledger payables` сверяют с «К выплате» то, что таблица ещё ведёт, а дни, где зеркало расходится с
-фактами, и факты, которые никому не начислены, только перечисляют. День, за который факты не отвечают (неделя не доказана,
-человек не сопоставлен с пользователем хаба, нет ставки), стоит как проведён и виден в «не занесено» как «неизвестно».
+Что откуда начисляется, с каких дней и как откатить — `docs/reference/accruals.md`, «Выключатели». Команды идут рядом с
+базой: `bash deploy/compose.sh exec -T app ledger payroll …`. Включать и откатывать только по слову владельца.
 
 ## Задания на маке
 
