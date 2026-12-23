@@ -158,7 +158,8 @@ func (s PotStatus) FeedProblem(now time.Time) string {
 	return ""
 }
 
-// AfterPots refreshes report accruals and the books after reaching the feed head.
+// AfterPots refreshes report accruals and the books after reaching the feed head with changes not yet accrued (dirty).
+// The rebuild clears dirty in its own transaction.
 var AfterPots func(context.Context, *db.Store, time.Time) error
 
 func init() {
@@ -239,6 +240,7 @@ func SyncPotDistributions(ctx context.Context, store *db.Store, c *Client, now t
 		if readErr != nil {
 			message = readErr.Error()
 		}
+		var dirty bool
 		err = writeTx(ctx, store, func(tx *sql.Tx) error {
 			r, err := tx.ExecContext(ctx, `UPDATE hub_pot_sync SET generation=generation+1,state=?,error=?,last_ok=CASE WHEN ?='ok' THEN ? ELSE last_ok END
     WHERE singleton=1 AND generation=?`, state, message, state, ts.Format(now), st.generation)
@@ -254,10 +256,13 @@ func SyncPotDistributions(ctx context.Context, store *db.Store, c *Client, now t
 			if err := savePotPage(ctx, tx, p, now); err != nil {
 				return err
 			}
-			if st.From != "" && (len(p.Changes) > 0 || st.State != "ok" || st.Held > 0 || len(p.Held) > 0 || *p.More) {
-				_, err = tx.ExecContext(ctx, `UPDATE hub_pot_sync SET dirty=1`)
+			// A feed that failed or went stale may have held days in a rebuild since: its return is a change too.
+			if st.From != "" && (len(p.Changes) > 0 || st.FeedProblem(now) != "" || st.Held > 0 || len(p.Held) > 0 || *p.More) {
+				if _, err := tx.ExecContext(ctx, `UPDATE hub_pot_sync SET dirty=1`); err != nil {
+					return err
+				}
 			}
-			return err
+			return tx.QueryRowContext(ctx, `SELECT dirty FROM hub_pot_sync WHERE singleton=1`).Scan(&dirty)
 		})
 		if err != nil {
 			if !errors.Is(err, errPotReader) {
@@ -272,10 +277,14 @@ func SyncPotDistributions(ctx context.Context, store *db.Store, c *Client, now t
 		if state == "reading" {
 			continue
 		}
-		if state == "ok" && st.From != "" && AfterPots != nil {
+		// dirty stays set until a rebuild commits, so a failed or interrupted one runs again on the next clean read.
+		if state == "ok" && dirty && AfterPots != nil {
 			err = AfterPots(ctx, store, now)
 			if err != nil {
-				_, markErr := store.RW.ExecContext(ctx, `UPDATE hub_pot_sync SET dirty=1 WHERE generation=?`, st.generation+1)
+				// The rebuild may have cleared the flag before it failed, and ctx may be what ended it.
+				markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_, markErr := store.RW.ExecContext(markCtx, `UPDATE hub_pot_sync SET dirty=1 WHERE generation=?`, st.generation+1)
+				cancel()
 				err = errors.Join(err, markErr)
 			}
 		}

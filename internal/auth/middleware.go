@@ -2,11 +2,13 @@ package auth
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goslingmanagment/ledger/internal/server"
@@ -60,13 +62,35 @@ func RequireAny(s *server.Server, scopes []string, h http.Handler) http.Handler 
 			server.WriteError(w, http.StatusForbidden, fmt.Sprintf("у ключа %s нет права %s", k.Name, strings.Join(scopes, " или ")))
 			return
 		}
-		tctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
-		if err := Touch(tctx, s.Store.RW, k, ts.Now()); err != nil {
-			s.Log.Warn("key last_used_at", "key", k.Name, "err", err)
-		}
-		cancel()
+		touchAsync(r.Context(), s, k, ts.Now())
 		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, k)))
 	})
+}
+
+// touchKey is a key of one database: tests open several in a process.
+type touchKey struct {
+	db *sql.DB
+	id int64
+}
+
+// touching holds the keys whose use is being written now.
+var touching sync.Map
+
+// touchAsync records the use of k beside the request: a read never waits for the single writer connection. Best effort,
+// one write a key at a time; a use dropped here is recorded by a later request.
+func touchAsync(ctx context.Context, s *server.Server, k Key, now time.Time) {
+	id := touchKey{s.Store.RW, k.ID}
+	if _, busy := touching.LoadOrStore(id, struct{}{}); busy {
+		return
+	}
+	go func() {
+		defer touching.Delete(id)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if err := Touch(ctx, s.Store.RW, k, now); err != nil {
+			s.Log.Warn("key last_used_at", "key", k.Name, "err", err)
+		}
+	}()
 }
 
 // serveHubKey is Require for an agent's hub key: the hub says whose it is, hub_agents says what that agent may do

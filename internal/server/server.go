@@ -109,7 +109,7 @@ func (s *Server) Run(ctx context.Context, addr string, scheduler bool) error {
 	s.book.mu.Lock()
 	s.book.scheduler = scheduler
 	s.book.mu.Unlock()
-	srv := &http.Server{Addr: addr, Handler: s.Mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: addr, Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	var wg sync.WaitGroup
