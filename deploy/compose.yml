@@ -18,6 +18,10 @@ services:
       TZ: Europe/Moscow
     ports:
       - '127.0.0.1:3300:8080'
+    networks:
+      default: {}
+      # Хаб на том же сервере ходит сюда по имени (http://ledger-app:8080), без nginx и TLS.
+      agency-internal: { aliases: [ledger-app] }
     volumes:
       - data:/data
     restart: unless-stopped
@@ -49,3 +53,6 @@ services:
 volumes:
   data:
     name: ${LEDGER_VOLUME:-ledger_data}
+networks:
+  # Общая с хабом, не принадлежит ни одному стеку: её создаёт deploy.sh (ensure_shared_network), если её нет.
+  agency-internal: { external: true }

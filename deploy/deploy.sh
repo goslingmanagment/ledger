@@ -50,6 +50,7 @@ previous_release=${LEDGER_RELEASE_DIR:?current.json names no release snapshot} p
 verify_release_snapshot "$previous_release"
 [[ -n $(dc ps -q app) ]] || { printf 'No running app.\n' >&2; exit 1; }
 if [[ $build_here != true ]]; then resolve_image "$target" "$image"; fi
+ensure_shared_network
 use_previous() {
   export LEDGER_IMAGE="$previous_image" LEDGER_BUILD="$previous_build" LEDGER_DEPLOYMENT="$previous_deployment" \
     LEDGER_RELEASE_DIR="$previous_release" LEDGER_COMPOSE_FILE="$previous_release/compose.yml" \
