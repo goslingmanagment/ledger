@@ -163,10 +163,26 @@ func (s PotStatus) FeedProblem(now time.Time) string {
 var AfterPots func(context.Context, *db.Store, time.Time) error
 
 func init() {
-	server.Every("hub-pots", 5*time.Minute, func(ctx context.Context, s *server.Server) error {
-		_, err := SyncConfiguredPots(ctx, s.Store, time.Now())
-		return err
-	})
+	f := RegisterFeed(&Feed{Name: FeedPots, Mark: CursorMark(potsCursor),
+		Sync: func(ctx context.Context, store *db.Store, now time.Time) error {
+			_, err := SyncConfiguredPots(ctx, store, now)
+			return err
+		},
+		Status: func(ctx context.Context, q ledger.Querier, now time.Time) (FeedStatus, error) {
+			st, err := ReadPotStatus(ctx, q)
+			fs := FeedStatus{State: st.State, LastOK: st.LastOK}
+			switch {
+			case st.State == "absent":
+			case st.FeedProblem(now) != "":
+				fs.Problem = st.FeedProblem(now)
+			case st.Held > 0:
+				fs.Problem = fmt.Sprintf("Workboard придержал раздачи: %d", st.Held)
+			case st.Dirty: // the days a failed or stale feed held are due too, and the cursor does not show it
+				fs.Problem = "раздачи Workboard прочитаны, начисления по ним ещё не пересчитаны"
+			}
+			return fs, err
+		}})
+	server.Every("hub-pots", 5*time.Minute, f.Job)
 }
 
 func SyncConfiguredPots(ctx context.Context, store *db.Store, now time.Time) (PotStatus, error) {

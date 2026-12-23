@@ -112,6 +112,7 @@ func setupHub(t *testing.T) *hubStand {
 	s.Mux.Handle("GET /read", Require(s, ScopeRead, who))
 	s.Mux.Handle("GET /payouts", Require(s, ScopePayouts, who))
 	s.Mux.Handle("GET /either", RequireAny(s, []string{ScopePayouts, ScopeRead}, who))
+	s.Mux.Handle("GET /silent", RequireSilent(s, ScopePayouts, who))
 	for _, sc := range []string{ScopeDecide, ScopePropose, ScopeReports, ScopeCollect, ScopeImport} {
 		s.Mux.Handle("POST /"+sc, Require(s, sc, who))
 	}
@@ -227,6 +228,43 @@ func TestHubKeyGetsOnlyTheRightsOfItsRow(t *testing.T) {
 		HubTokenPrefix, Hash(reader)).Scan(&leaked)
 	if leaked != 0 {
 		t.Fatal("the audit holds a key or a digest")
+	}
+}
+
+// A silent route checks the same rights and leaves no trace of a call that passed; a refused hub key is still written.
+func TestASilentRouteWritesNothingOfACallThatPassed(t *testing.T) {
+	h := setupHub(t)
+	ctx := context.Background()
+	payer, other := HubTokenPrefix+"payer", HubTokenPrefix+"other"
+	h.hub.set(func(f *fakeHub) { f.active[Hash(payer)], f.active[Hash(other)] = "hub-server", "gengar" })
+	for code, scope := range map[string]string{"hub-server": ScopePayouts, "gengar": ScopeRead} {
+		if _, err := SetHubAgent(ctx, h.st.RW, code, []string{scope}, "", ts.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	own, _, err := Create(ctx, h.st.RW, "hub-server", []string{ScopePayouts}, false, ts.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, _, err := Create(ctx, h.st.RW, "reader", []string{ScopeRead}, false, ts.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		token string
+		want  int
+	}{{own, 200}, {reader, 403}, {payer, 200}, {other, 403}, {"nobody", 401}} {
+		if code, body := call(t, h.srv, "GET", "/silent", c.token); code != c.want {
+			t.Errorf("%d %s, want %d", code, body, c.want)
+		}
+	}
+	waitTouched(t)
+	var used int
+	if err := h.st.RO.QueryRow(`SELECT count(*) FROM keys WHERE last_used_at IS NOT NULL`).Scan(&used); err != nil || used != 0 {
+		t.Errorf("%d keys marked as used %v", used, err)
+	}
+	if got := audited(t, h.st); len(got) != 1 || got[0].code != "gengar" || got[0].status != 403 {
+		t.Errorf("audit: %+v", got)
 	}
 }
 

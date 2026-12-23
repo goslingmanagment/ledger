@@ -45,15 +45,28 @@ var hubLimit = 200
 // pots follow the decisions. What it returns is kept in the pass's status. nil — nothing follows.
 var AfterHub func(ctx context.Context, store *db.Store, now time.Time) (any, error)
 
+// HubStale is how old the last good read of the feed may be: the job reads it every 5 minutes.
+const HubStale = time.Hour
+
 func init() {
-	server.Every(HubJob, 5*time.Minute, func(ctx context.Context, s *server.Server) error {
-		cfg, err := hub.ConfigFromEnv()
-		if err != nil {
+	f := hub.RegisterFeed(&hub.Feed{Name: hub.FeedDecisions, Mark: hub.CursorMark(hubCursor), Derived: true, // the pots (AfterHub)
+		Sync: func(ctx context.Context, store *db.Store, now time.Time) error {
+			cfg, err := hub.ConfigFromEnv()
+			if err != nil {
+				return err
+			}
+			_, err = SyncHub(ctx, store, hub.NewClient(cfg, nil), now)
 			return err
-		}
-		_, err = SyncHub(ctx, s.Store, hub.NewClient(cfg, nil), time.Now())
-		return err
-	})
+		},
+		Status: func(ctx context.Context, q ledger.Querier, now time.Time) (hub.FeedStatus, error) {
+			st, err := ReadHubStatus(ctx, q)
+			var last *hub.Reading
+			if st != nil {
+				last = &hub.Reading{OK: st.OK, Absent: st.Absent, LastOK: st.LastOKAt, Error: st.Error, Held: st.Held, Stale: HubStale}
+			}
+			return last.Status(now), err
+		}})
+	server.Every(HubJob, 5*time.Minute, f.Job)
 }
 
 // HubStatus is the last pass over Hub's feed of decisions (cursors hub:sale_decisions:status).

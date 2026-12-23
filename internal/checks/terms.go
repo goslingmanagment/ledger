@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/goslingmanagment/ledger/internal/payroll"
 	"github.com/goslingmanagment/ledger/internal/ts"
@@ -12,9 +11,6 @@ import (
 
 // payTermsCheck is the name of PayTerms.
 const payTermsCheck = "условия оплаты: реестр хаба и вкладки"
-
-// payTermsStale is how old the last read of the registry's terms may be once they price the days: the job reads every 15 minutes.
-const payTermsStale = 2 * time.Hour
 
 // PayTerms compares the pay terms of Hub's people registry with the tabs' headers (payroll.CompareTerms). While
 // settings.payroll_terms_hub_from is empty or later than today the headers price every day: the check never fails and
@@ -38,7 +34,7 @@ func PayTerms(ctx context.Context, e Env) Result {
 	case !st.OK:
 		readProblem = fmt.Sprintf("реестр людей хаба не прочитан %s: %s; последнее удачное чтение — %s", st.At, st.Error, orNever(st.LastOKAt))
 	case on:
-		if t, err := ts.Parse(st.LastOKAt); err != nil || e.Now.Sub(t) > payTermsStale {
+		if t, err := ts.Parse(st.LastOKAt); err != nil || e.Now.Sub(t) > payroll.HubTermsStale {
 			readProblem = "условия реестра не читались больше двух часов: последнее удачное чтение — " + orNever(st.LastOKAt)
 		}
 	}

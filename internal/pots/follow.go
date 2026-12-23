@@ -406,6 +406,9 @@ func FollowHub(ctx context.Context, store *db.Store, now time.Time) (FollowRepor
 		}
 		rep.Added++
 	}
+	if err := hub.NoteTaken(ctx, tx, hub.FeedDecisions, now); err != nil {
+		return rep, err
+	}
 	if err := tx.Commit(); err != nil {
 		return rep, err
 	}

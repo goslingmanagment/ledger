@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/goslingmanagment/ledger/internal/decisions"
 	"github.com/goslingmanagment/ledger/internal/pots"
@@ -13,9 +12,6 @@ import (
 
 // hubDecisionsCheck is the name of HubDecisions.
 const hubDecisionsCheck = "решения хаба о продажах доходят"
-
-// hubDecisionsStale is how old the last good read of Hub's feed of decisions may be: the job reads it every 5 minutes.
-const hubDecisionsStale = time.Hour
 
 // HubDecisions: Hub's decisions about whose a sale is reach ledger and what follows them is done. While
 // settings.sale_decisions_hub_from is empty nothing reads the decisions: the check never fails and says what the mirror
@@ -57,7 +53,7 @@ func HubDecisions(ctx context.Context, e Env) Result {
 		readProblem = st.Error
 	default:
 		t, err := ts.Parse(st.LastOKAt)
-		if err != nil || e.Now.Sub(t) > hubDecisionsStale {
+		if err != nil || e.Now.Sub(t) > decisions.HubStale {
 			readProblem = "лента решений хаба не читалась больше часа: последнее удачное чтение — " + orNever(st.LastOKAt)
 			break
 		}

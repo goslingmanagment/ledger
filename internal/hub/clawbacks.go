@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -208,10 +209,24 @@ var AfterClawbacks func(context.Context, *db.Store, time.Time) error
 var clawbackSyncMu sync.Mutex
 
 func init() {
-	server.Every("hub-clawbacks", time.Minute, func(ctx context.Context, s *server.Server) error {
-		_, err := SyncConfiguredClawbacks(ctx, s.Store, time.Now())
-		return err
-	})
+	f := RegisterFeed(&Feed{Name: FeedClawbacks,
+		Sync: func(ctx context.Context, store *db.Store, now time.Time) error {
+			_, err := SyncConfiguredClawbacks(ctx, store, now)
+			return err
+		},
+		// The snapshot's rev: the mirror is written with it in one transaction.
+		Mark: func(ctx context.Context, q ledger.Querier) (string, error) {
+			st, err := ReadClawbacksStatus(ctx, q)
+			if err != nil || st.LastOK == "" {
+				return "", err
+			}
+			return strconv.FormatInt(st.Rev, 10), nil
+		},
+		Status: func(ctx context.Context, q ledger.Querier, now time.Time) (FeedStatus, error) {
+			st, err := ReadClawbacksStatus(ctx, q)
+			return FeedStatus{State: st.State, LastOK: st.LastOK, Problem: st.Problem(now)}, err
+		}})
+	server.Every("hub-clawbacks", time.Minute, f.Job)
 	server.Register(func(s *server.Server) {
 		s.Mux.Handle("POST /v1/hub/clawbacks/sync", auth.RequireAny(s, []string{auth.ScopePayouts, auth.ScopeDecide}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Hub's ping gives up after a few seconds; its disconnect must not cancel the rebuild mid-transaction.
