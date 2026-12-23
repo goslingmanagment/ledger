@@ -163,10 +163,20 @@ func (s HomesStatus) Problem(now time.Time) string {
 }
 
 func init() {
-	server.Every("hub-homes", 5*time.Minute, func(ctx context.Context, s *server.Server) error {
-		_, err := SyncConfiguredHomes(ctx, s.Store, time.Now())
-		return err
-	})
+	f := RegisterFeed(&Feed{Name: FeedSaleHomes, Mark: CursorMark(homesCursor), Derived: true, // the facts (accruals.Rebuild)
+		Sync: func(ctx context.Context, store *db.Store, now time.Time) error {
+			_, err := SyncConfiguredHomes(ctx, store, now)
+			return err
+		},
+		Status: func(ctx context.Context, q ledger.Querier, now time.Time) (FeedStatus, error) {
+			st, err := ReadHomesStatus(ctx, q)
+			fs := FeedStatus{State: st.State, LastOK: st.LastOK, Problem: st.Error}
+			if fs.Problem == "" && st.State != "absent" {
+				fs.Problem = st.Problem(now)
+			}
+			return fs, err
+		}})
+	server.Every("hub-homes", 5*time.Minute, f.Job)
 }
 
 func SyncConfiguredHomes(ctx context.Context, store *db.Store, now time.Time) (HomesStatus, error) {

@@ -1065,9 +1065,6 @@ func ShiftReports(ctx context.Context, e Env) Result {
 // hubReportsCheck is the name of HubReports.
 const hubReportsCheck = "сданные в хабе отчёты сохраняются"
 
-// hubReportsStale is how old the last good read of Hub's feed may be: the job reads it every 5 minutes.
-const hubReportsStale = time.Hour
-
 // HubReports: the reports handed in in Hub reach ledger — the age of the last good read of Hub's feed (the job
 // hub-reports), every current version Hub served that could not be stored: a person's code not in people, a page not
 // in hub_pages, sums that do not add up, and every version Hub holds back from ledger's key (a line on a page outside
@@ -1142,7 +1139,7 @@ func HubReports(ctx context.Context, e Env) Result {
 	}
 	last, age, stale := "никогда", "", true
 	if t, err := ts.Parse(st.LastOKAt); err == nil {
-		last, age, stale = st.LastOKAt, fmt.Sprintf(" (%d мин назад)", int(e.Now.Sub(t).Minutes())), e.Now.Sub(t) > hubReportsStale
+		last, age, stale = st.LastOKAt, fmt.Sprintf(" (%d мин назад)", int(e.Now.Sub(t).Minutes())), e.Now.Sub(t) > reports.HubStale
 	}
 	switch {
 	case !st.OK:

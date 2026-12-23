@@ -44,15 +44,39 @@ const (
 	termsOverlap = 10 * time.Minute
 )
 
+// HubTermsStale is how old the last read of the terms may be once they price the days: the job reads every 15 minutes.
+const HubTermsStale = 2 * time.Hour
+
 func init() {
-	server.Every(HubTermsJob, 15*time.Minute, func(ctx context.Context, s *server.Server) error {
-		cfg, err := hub.ConfigFromEnv()
-		if err != nil {
+	f := hub.RegisterFeed(&hub.Feed{Name: hub.FeedTeam,
+		Sync: func(ctx context.Context, store *db.Store, now time.Time) error {
+			cfg, err := hub.ConfigFromEnv()
+			if err != nil {
+				return err
+			}
+			_, err = SyncHubTerms(ctx, store, hub.NewClient(cfg, nil), now)
 			return err
+		},
+		// A change committed late is read in the overlap: it is older than the cursor and does not move it.
+		Mark: hub.WriteMark(termsCursor, `SELECT MAX(at) FROM (SELECT MAX(stored_at) AS at FROM hub_people
+			UNION ALL SELECT MAX(stored_at) FROM hub_pay_terms UNION ALL SELECT MAX(gone_at) FROM hub_pay_terms
+			UNION ALL SELECT MAX(stored_at) FROM hub_person_rights UNION ALL SELECT MAX(gone_at) FROM hub_person_rights)`),
+		Status: func(ctx context.Context, q ledger.Querier, now time.Time) (hub.FeedStatus, error) {
+			st, err := ReadTermsStatus(ctx, q)
+			var last *hub.Reading
+			if st != nil {
+				// A key without read:pay_terms fails nothing here, but the terms are not read.
+				last = &hub.Reading{OK: st.OK && !st.NoTerms, Absent: st.Absent, LastOK: st.LastOKAt, Error: st.Error, Stale: HubTermsStale}
+			}
+			return last.Status(now), err
+		}})
+	server.Every(HubTermsJob, 15*time.Minute, f.Job)
+	hub.AfterFeed = func(ctx context.Context, store *db.Store, now time.Time) error {
+		if _, err := Rebuild(ctx, store, now); err != nil {
+			return fmt.Errorf("долги после ленты хаба: %w", err)
 		}
-		_, err = SyncHubTerms(ctx, s.Store, hub.NewClient(cfg, nil), time.Now())
-		return err
-	})
+		return nil
+	}
 }
 
 // TermsHubFrom is the first day whose accruals take the registry's terms, "" when the tabs' headers.

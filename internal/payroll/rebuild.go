@@ -71,7 +71,8 @@ var Refresh func(ctx context.Context, tx *sql.Tx, now time.Time) error
 func Rebuild(ctx context.Context, store *db.Store, now time.Time) (Report, error) {
 	var rep Report
 	// From payroll_terms_hub_from the registry's newcomers have their people rows before anything reads people.
-	if err := projectPeople(ctx, store, now); err != nil {
+	projected, err := projectPeople(ctx, store, now)
+	if err != nil {
 		return rep, err
 	}
 	tx, err := store.RW.BeginTx(ctx, nil)
@@ -79,6 +80,12 @@ func Rebuild(ctx context.Context, store *db.Store, now time.Time) (Report, error
 		return rep, err
 	}
 	defer tx.Rollback()
+	// How far of each feed of Hub this rebuild takes; committed with what it posts (hub_applied, GET /v1/state).
+	marks, err := hub.TakenMarks(ctx, tx)
+	if err != nil {
+		return rep, err
+	}
+	marks[hub.FeedTeam] = projected[hub.FeedTeam] // a person read since then is not projected
 	if Refresh != nil {
 		if err := Refresh(ctx, tx, now); err != nil {
 			return rep, fmt.Errorf("начисления по отчётам: %w", err)
@@ -144,6 +151,9 @@ func Rebuild(ctx context.Context, store *db.Store, now time.Time) (Report, error
 		return rep, err
 	}
 	if err := rebuildFIFO(ctx, tx); err != nil {
+		return rep, err
+	}
+	if err := hub.WriteApplied(ctx, tx, marks, now); err != nil {
 		return rep, err
 	}
 	if err := tx.Commit(); err != nil {

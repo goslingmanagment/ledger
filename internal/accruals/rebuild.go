@@ -97,6 +97,9 @@ func Rebuild(ctx context.Context, store *db.Store, now time.Time) (Report, error
 	if err != nil {
 		return rep, err
 	}
+	if err := hub.NoteTaken(ctx, tx, hub.FeedSaleHomes, now); err != nil {
+		return rep, err
+	}
 	if err := tx.Commit(); err != nil {
 		return rep, err
 	}

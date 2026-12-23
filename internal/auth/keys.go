@@ -29,7 +29,9 @@ const (
 	ScopeDecide  = "decide"  // the owner's decisions: openclaw-main from the brief, the owner's agent sessions one proposal at a time
 	ScopeCollect = "collect" // collectors on the Mac send events
 	ScopeImport  = "import"  // one-off imports
-	// ScopePayouts opens GET /v1/payouts, GET /v1/payouts/prepare, GET /v1/payouts/person (only this scope: one person's
+	// ScopePayouts opens GET /v1/state (only this scope: whether anything changed and how far Hub's feeds are read and
+	// accrued), POST /v1/hub/sync and POST /v1/hub/clawbacks/sync (read Hub's feeds now, as the jobs do),
+	// GET /v1/payouts, GET /v1/payouts/prepare, GET /v1/payouts/person (only this scope: one person's
 	// own pay without terms), GET /v1/payouts/checks (only this scope: the last run of the health checks — key, sentence,
 	// severity, failing since — and the tabs of the week-columns notice), GET /v1/health/jobs (only this scope: the last
 	// outcome of each scheduled job since the process started), GET /v1/payouts/counterparty-payments (only this scope: the

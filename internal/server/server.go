@@ -30,6 +30,7 @@ type Server struct {
 	started    time.Time
 	jobs       []job
 	book       *jobBook // the last outcome of each job, in memory: a restart forgets it
+	stopping   chan struct{}
 }
 
 // jobBook keeps the last outcome of each job by its index in jobs.
@@ -73,7 +74,8 @@ func Every(name string, interval time.Duration, run func(context.Context, *Serve
 
 // New builds the server with every registered route.
 func New(store *db.Store, log *slog.Logger, deployment string) *Server {
-	s := &Server{Store: store, Log: log, Mux: http.NewServeMux(), Deployment: deployment, started: time.Now()}
+	s := &Server{Store: store, Log: log, Mux: http.NewServeMux(), Deployment: deployment, started: time.Now(),
+		stopping: make(chan struct{})}
 	s.Mux.HandleFunc("GET /health", s.health)
 	regMu.Lock()
 	installers := append([]func(*Server){}, routes...)
@@ -85,6 +87,10 @@ func New(store *db.Store, log *slog.Logger, deployment string) *Server {
 	}
 	return s
 }
+
+// Stopping is closed when Run begins to shut down: a handler that waits for something answers then, so that it does not
+// hold the shutdown.
+func (s *Server) Stopping() <-chan struct{} { return s.stopping }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
@@ -127,6 +133,9 @@ func (s *Server) Run(ctx context.Context, addr string, scheduler bool) error {
 	case err := <-errc:
 		return err
 	case <-ctx.Done():
+	}
+	if s.stopping != nil {
+		close(s.stopping)
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

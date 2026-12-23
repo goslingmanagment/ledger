@@ -27,6 +27,17 @@ func Require(s *server.Server, scope string, h http.Handler) http.Handler {
 
 // RequireAny is Require for a route open to several scopes: a key with any one of them passes.
 func RequireAny(s *server.Server, scopes []string, h http.Handler) http.Handler {
+	return require(s, scopes, h, true)
+}
+
+// RequireSilent is Require for GET /v1/state, which answers as soon as anything is committed to the database: a call that
+// passes writes nothing there — neither the key's last_used_at nor a hub_key_calls row — or it would wake itself for ever.
+func RequireSilent(s *server.Server, scope string, h http.Handler) http.Handler {
+	return require(s, []string{scope}, h, false)
+}
+
+// require checks the key and, with trace, records the call in the database.
+func require(s *server.Server, scopes []string, h http.Handler, trace bool) http.Handler {
 	if len(scopes) == 0 {
 		panic("auth.Require: no scope")
 	}
@@ -42,7 +53,7 @@ func RequireAny(s *server.Server, scopes []string, h http.Handler) http.Handler 
 			return
 		}
 		if strings.HasPrefix(token, HubTokenPrefix) {
-			serveHubKey(s, scopes, h, w, r, token)
+			serveHubKey(s, scopes, h, w, r, token, trace)
 			return
 		}
 		k, err := Lookup(r.Context(), s.Store.RO, token)
@@ -62,7 +73,9 @@ func RequireAny(s *server.Server, scopes []string, h http.Handler) http.Handler 
 			server.WriteError(w, http.StatusForbidden, fmt.Sprintf("у ключа %s нет права %s", k.Name, strings.Join(scopes, " или ")))
 			return
 		}
-		touchAsync(r.Context(), s, k, ts.Now())
+		if trace {
+			touchAsync(r.Context(), s, k, ts.Now())
+		}
 		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, k)))
 	})
 }
@@ -94,8 +107,9 @@ func touchAsync(ctx context.Context, s *server.Server, k Key, now time.Time) {
 }
 
 // serveHubKey is Require for an agent's hub key: the hub says whose it is, hub_agents says what that agent may do
-// here (only HubScopes), and every call that reaches the table is written to hub_key_calls under the agent's code.
-func serveHubKey(s *server.Server, scopes []string, h http.Handler, w http.ResponseWriter, r *http.Request, token string) {
+// here (only HubScopes), and every call that reaches the table is written to hub_key_calls under the agent's code
+// (without trace — only a refused one).
+func serveHubKey(s *server.Server, scopes []string, h http.Handler, w http.ResponseWriter, r *http.Request, token string, trace bool) {
 	hk := currentHubKeys()
 	if hk == nil || len(token) > 256 {
 		unauthorized(w, "ключ хаба здесь не принимается: у ledger нет своего ключа хаба (LEDGER_HUB_INTROSPECT_KEY)")
@@ -145,7 +159,9 @@ func serveHubKey(s *server.Server, scopes []string, h http.Handler, w http.Respo
 	k := Key{Name: hubKeyName(ans.Code), Scopes: a.Scopes}
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	h.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), ctxKey{}, k)))
-	audit(rec.status)
+	if trace {
+		audit(rec.status)
+	}
 }
 
 // statusRecorder remembers the status a handler answered with.

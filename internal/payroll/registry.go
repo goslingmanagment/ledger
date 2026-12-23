@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/goslingmanagment/ledger/internal/db"
+	"github.com/goslingmanagment/ledger/internal/hub"
 	"github.com/goslingmanagment/ledger/internal/ledger"
 )
 
@@ -264,17 +265,22 @@ func Newcomers(ctx context.Context, q ledger.Querier) ([]Newcomer, error) {
 	return out, nil
 }
 
-// projectPeople runs ProjectRegistryPeople in a transaction of its own.
-func projectPeople(ctx context.Context, store *db.Store, now time.Time) error {
+// projectPeople runs ProjectRegistryPeople in a transaction of its own and returns the marks of Hub's feeds it saw
+// (hub.TakenMarks).
+func projectPeople(ctx context.Context, store *db.Store, now time.Time) (map[string]string, error) {
 	tx, err := store.RW.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
-	if _, err := ProjectRegistryPeople(ctx, tx, now); err != nil {
-		return fmt.Errorf("люди из реестра: %w", err)
+	marks, err := hub.TakenMarks(ctx, tx)
+	if err != nil {
+		return nil, err
 	}
-	return tx.Commit()
+	if _, err := ProjectRegistryPeople(ctx, tx, now); err != nil {
+		return nil, fmt.Errorf("люди из реестра: %w", err)
+	}
+	return marks, tx.Commit()
 }
 
 // registryPayee is the SQL condition, on people p, of a registry person paid from the registry's terms: from
