@@ -69,6 +69,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	ro.SetMaxOpenConns(4)
+	ro.SetMaxIdleConns(4) // the default of 2 closes and reopens readers under parallel requests
 	return &Store{Path: path, RW: rw, RO: ro}, nil
 }
 

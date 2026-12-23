@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"log/slog"
@@ -116,9 +117,64 @@ func TestLastUsedAtAtMostOnceAMinute(t *testing.T) {
 		if code, _ := get(t, srv, "Bearer "+token); code != http.StatusOK {
 			t.Fatalf("request: %d", code)
 		}
+		waitTouched(t)
 		if got, want := lastUsed(), ts.Format(t0.Add(step.want)); got != want {
 			t.Fatalf("after %s: last_used_at %s, want %s", step.after, got, want)
 		}
+	}
+}
+
+// waitTouched waits until no use of a key is being written.
+func waitTouched(t *testing.T) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		busy := false
+		touching.Range(func(any, any) bool { busy = true; return false })
+		if !busy {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("a touch is still running")
+		}
+	}
+}
+
+// A long write must not hold a read: the use of the key is recorded once the writer is free, by one goroutine.
+func TestReadDoesNotWaitForTheWriter(t *testing.T) {
+	st, srv := setup(t)
+	ctx := context.Background()
+	token, _, err := Create(ctx, st.RW, "reader", []string{ScopeRead}, false, ts.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := st.RW.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	waits := st.RW.Stats().WaitCount
+	start := time.Now()
+	for range 5 {
+		if code, body := get(t, srv, "Bearer "+token); code != http.StatusOK {
+			t.Fatalf("request: %d %s", code, body)
+		}
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("reads waited for the writer: %s", d)
+	}
+	for end := time.Now().Add(time.Second); st.RW.Stats().WaitCount == waits && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+	if n := st.RW.Stats().WaitCount - waits; n != 1 {
+		t.Fatalf("%d touches wait for the writer, want 1", n)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	waitTouched(t)
+	var used sql.NullString
+	if err := st.RW.QueryRow(`SELECT last_used_at FROM keys WHERE name = 'reader'`).Scan(&used); err != nil || !used.Valid {
+		t.Fatalf("last_used_at %v %v", used, err)
 	}
 }
 
