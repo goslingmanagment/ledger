@@ -11,6 +11,43 @@ import (
 	"github.com/goslingmanagment/ledger/internal/money"
 )
 
+func TestDailySwapSpread(t *testing.T) {
+	s, ctx := openDB(t)
+	now := time.Now()
+	add := func(id, at, coin, amount string) {
+		t.Helper()
+		if _, _, err := ledger.AddEvent(ctx, s.RW, ledger.Event{Source: "bybit", SourceID: "funding:" + id, Kind: "funding", OccurredAt: at,
+			Payload: FundingRow{ID: id, Coin: coin, Signed: amount, Type: "Convert", At: at}}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("a", "2026-09-11T10:00:00+03:00", "USDT", "-50")
+	add("b", "2026-09-11T10:00:00+03:00", "USDC", "49.856")
+	add("c", "2026-09-11T14:00:00+03:00", "USDT", "-70")
+	add("d", "2026-09-11T14:00:01+03:00", "USDC", "69.806")
+	add("e", "2026-09-11T15:00:00+03:00", "USDT", "-80") // no other leg
+	d := ledger.Document{Num: 1, Date: "2026-09-11", Type: "expense", Category: "Комиссии", Counterparty: "Bybit",
+		Model: "—", Currency: "USDT", Method: "Bybit Convert", Status: "paid", Note: "x", Author: "t", Origin: "t"}
+	check := func(want int) {
+		t.Helper()
+		if _, _, err := ledger.PutDocument(ctx, s.RW, d, now); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ConvertedFunding(ctx, s.RO)
+		if err != nil || len(got) != want || got["e"] {
+			t.Fatalf("want %d matched legs, got %v, %v", want, got, err)
+		}
+	}
+	d.Amount = "0.33" // adding rounded spreads loses a cent
+	check(0)
+	d.Amount, d.Type = "0.34", "income"
+	check(0)
+	d.Type = "expense"
+	check(4)
+	d.Num = 2 // duplicate evidence
+	check(0)
+}
+
 func TestConvertPostsOnceAndRespectsTheJournal(t *testing.T) {
 	ctx := context.Background()
 	s, err := db.Open(filepath.Join(t.TempDir(), "l.db"))

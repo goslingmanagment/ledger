@@ -19,6 +19,7 @@ import (
 	"github.com/goslingmanagment/ledger/internal/hub"
 	"github.com/goslingmanagment/ledger/internal/journal"
 	"github.com/goslingmanagment/ledger/internal/ledger"
+	"github.com/goslingmanagment/ledger/internal/money"
 	"github.com/goslingmanagment/ledger/internal/payroll"
 	"github.com/goslingmanagment/ledger/internal/ts"
 )
@@ -390,6 +391,44 @@ func (s DBSource) BybitIncomes(date string) ([]float64, bool) {
 		out = append(out, v)
 	}
 	return out, rows.Err() == nil
+}
+
+// splitCredit requires one completed internal deposit. Every distinct linked document
+// must still be a paid income posted to Bybit in the same currency on that day.
+func (s DBSource) splitCredit(t *Transfer) (bool, error) {
+	if s.DocsAsOf != "" {
+		return false, nil // never use current links to explain a historical snapshot
+	}
+	var amount string
+	var sum int64
+	err := s.Q.QueryRowContext(s.Ctx, `WITH linked AS (
+		SELECT DISTINCT event_id, document_num FROM event_links
+		WHERE document_num IS NOT NULL AND event_id IN (SELECT event_id FROM event_links WHERE document_num = ?)
+	)
+	SELECT json_extract(v.payload, '$.amount'), sum(d.amount_micros)
+	FROM linked x JOIN events v ON v.id = x.event_id
+	LEFT JOIN v_documents d ON d.num = x.document_num AND d.date = ? AND d.status = 'paid'
+		AND d.type = 'income' AND d.currency = json_extract(v.payload, '$.coin') AND d.amount_micros > 0
+		AND NOT EXISTS (SELECT 1 FROM event_links y JOIN events other ON other.id = y.event_id
+			WHERE y.document_num = d.num AND y.event_id <> v.id AND other.source = 'bybit'
+			AND other.kind IN ('internal_deposit', 'deposit', 'p2p'))
+		AND d.amount_micros = (SELECT sum(l.amount) FROM entries e JOIN lines l ON l.entry_id = e.id
+			WHERE e.document_id = d.id AND l.account = 'bybit'
+			AND NOT EXISTS (SELECT 1 FROM entries r WHERE r.reverses_id = e.id))
+	WHERE v.source = 'bybit' AND v.kind = 'internal_deposit' AND substr(v.occurred_at, 1, 10) = ?
+		AND json_extract(v.payload, '$.direction') = 'income' AND CAST(json_extract(v.payload, '$.status') AS TEXT) = '2'
+	GROUP BY v.id
+	HAVING count(*) > 1 AND count(*) = count(d.id)
+		AND count(*) FILTER (WHERE d.num = ? AND d.amount_micros = ?) = 1`,
+		t.N, t.Date, t.Date, t.N, int64(money.FromFloat(t.Amount))).Scan(&amount, &sum)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	total, err := money.Parse(amount)
+	return int64(total) == sum, err
 }
 
 // JournalRows returns the journal rows as of a cut ("" = current), in the script's (date, num) order.

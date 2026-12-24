@@ -163,9 +163,26 @@ func ConvertedFunding(ctx context.Context, q ledger.Querier) (map[string]bool, e
 	if err != nil {
 		return nil, err
 	}
-	ids := map[string]bool{}
+	groups := map[string][]convertPair{}
 	for _, p := range pairs {
 		if p.swap {
+			day := ts.Date(p.usdt.t)
+			groups[day] = append(groups[day], p)
+		}
+	}
+	covered := map[string]bool{}
+	for day, swaps := range groups {
+		covered[day], err = dailySwapCovered(ctx, q, day, swaps)
+		if err != nil {
+			return nil, err
+		}
+	}
+	ids := map[string]bool{}
+	for _, p := range pairs {
+		if !p.swap && p.account == "" {
+			continue
+		}
+		if p.swap && !covered[ts.Date(p.usdt.t)] {
 			answered, err := swapAnswered(ctx, q, p)
 			if err != nil {
 				return nil, err
@@ -173,8 +190,6 @@ func ConvertedFunding(ctx context.Context, q ledger.Querier) (map[string]bool, e
 			if !answered {
 				continue
 			}
-		} else if p.account == "" {
-			continue
 		}
 		for _, id := range p.ids {
 			ids[strings.TrimPrefix(id, "funding:")] = true
@@ -313,6 +328,36 @@ func swapAnswered(ctx context.Context, q ledger.Querier, p convertPair) (bool, e
 	err := q.QueryRowContext(ctx, `SELECT count(*) FROM v_documents WHERE method LIKE 'Bybit Convert%' AND status = 'paid'
 		AND abs(amount_micros - ?) < 10000 AND abs(julianday(date) - julianday(?)) <= 3`, int64(diff), p.at[:10]).Scan(&n)
 	return n > 0, err
+}
+
+// A single journal row may record the day's spread on several stable swaps. Only accept the
+// whole group in one direction, with one paid row of the exact signed total rounded once.
+func dailySwapCovered(ctx context.Context, q ledger.Querier, day string, swaps []convertPair) (bool, error) {
+	if len(swaps) < 2 {
+		return false, nil
+	}
+	first := swaps[0]
+	var diff float64
+	for _, p := range swaps {
+		if p.usdt.coin != first.usdt.coin || p.coin != first.coin || p.at[:10] != day {
+			return false, nil
+		}
+		diff += -p.usdt.delta - p.qty
+	}
+	kind := "expense"
+	if diff < 0 {
+		kind = "income"
+	}
+	total := money.RoundCents(money.FromFloat(math.Abs(diff)))
+	if total == 0 {
+		return false, nil
+	}
+	var covered bool
+	err := q.QueryRowContext(ctx, `SELECT count(*) = 1 AND count(*) FILTER (
+			WHERE type = ? AND currency = ? AND amount_micros = ?) = 1
+		FROM v_documents WHERE date = ? AND method LIKE 'Bybit Convert%' AND status = 'paid'`,
+		kind, first.usdt.coin, int64(total), day).Scan(&covered)
+	return covered, err
 }
 
 // activeConvert finds the conversion's entry that stands and how many revisions it had.

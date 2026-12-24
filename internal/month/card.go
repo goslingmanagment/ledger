@@ -697,11 +697,7 @@ func (c *Card) checks(tabsErr string, own bool) []Check {
 				notes = append(notes, m)
 			}
 		}
-		hits, ok := cv.Src.BybitIncomes(t.Date)
-		found := false
-		for _, a := range hits {
-			found = found || math.Abs(a-credited) <= .01
-		}
+		found, ok := cv.BybitCredited(t)
 		if !ok {
 			fails = append(fails, "не проверено: движения Bybit не читаются")
 		} else if !found {
