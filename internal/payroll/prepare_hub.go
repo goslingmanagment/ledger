@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -27,7 +26,7 @@ import (
 // Active Hub decisions (hub_decision) are searched by state (not applied / not counted) across all sales on or after
 // settings.sale_decisions_hub_from, so a late decision for an already-paid period still surfaces. Frozen ledger tables
 // (sale_decisions, sale_questions) are never flagged.
-func hubFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, card Person, now time.Time, f *flagger) error {
+func hubFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, card Person, pages hub.ReportPages, now time.Time, f *flagger) error {
 	winFrom, winTo, err := hubFlagWindow(ctx, q, b, ts.Date(now))
 	if err != nil {
 		return err
@@ -36,7 +35,18 @@ func hubFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, card Person
 	if err != nil {
 		return err
 	}
-	isHubBasis, err := HubBasisDays(ctx, q, "")
+	var own hub.ReportPages // the person's
+	hubDays := map[string]bool{}
+	for _, p := range pages {
+		if p.Person != b.Slug {
+			continue
+		}
+		own = append(own, p)
+		if p.Basis == "hub" {
+			hubDays[p.Person+"\x00"+p.Date] = true
+		}
+	}
+	isHubBasis, err := hubBasis(ctx, q, hubFrom, hubDays)
 	if err != nil {
 		return err
 	}
@@ -63,13 +73,13 @@ func hubFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, card Person
 	if err := hubPendingAddFlags(ctx, q, b.Slug, winFrom, winTo, isHubBasis, f); err != nil {
 		return err
 	}
-	if err := hubBoardPostFlags(ctx, q, b.Slug, hubFrom, winFrom, winTo, f); err != nil {
+	if err := hubBoardPostFlags(ctx, q, b.Slug, own, hubFrom, winFrom, winTo, f); err != nil {
 		return err
 	}
 	if err := hubNoteFlags(ctx, q, b.Slug, winFrom, winTo, isHubBasis, f); err != nil {
 		return err
 	}
-	if err := hubPostDayAddFlags(ctx, q, b.Slug, b.ReportsFrom, hubFrom, winFrom, winTo, f); err != nil {
+	if err := hubPostDayAddFlags(ctx, q, b.Slug, own, b.ReportsFrom, hubFrom, winFrom, winTo, f); err != nil {
 		return err
 	}
 	if err := hubClawbackFlags(ctx, q, b, now, f); err != nil {
@@ -265,6 +275,14 @@ func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card P
 		}
 		return isHubBasis(slug, day) || hubReportDays[day]
 	}
+	refs := make([]string, len(list))
+	for i, d := range list {
+		refs[i] = d.txRef
+	}
+	sales, err := lookupHubSales(ctx, q, refs)
+	if err != nil {
+		return err
+	}
 
 	for _, d := range list {
 		var shares []hub.SaleDecisionShare
@@ -295,12 +313,7 @@ func hubDecisionFlags(ctx context.Context, q ledger.Querier, slug string, card P
 			continue
 		}
 
-		var info hubSaleInfo
-		if d.txRef != "" {
-			if info, err = lookupHubSale(ctx, q, d.txRef); err != nil {
-				return err
-			}
-		}
+		info := sales[d.txRef]
 		refA, refB := info.refs.Either()
 		var countedMicros, lineNet int64
 		if d.txRef != "" && len(countedLines) > 0 {
@@ -558,42 +571,25 @@ func hubPendingAddFlags(ctx context.Context, q ledger.Querier, slug, winFrom, wi
 
 // hubBoardPostFlags adds informational (non-blocking) flags when a Telegram post on a Hub/board-basis day differs from
 // the counted Hub shift report — including blocked posts excluded from v_report_pages whose parsed amounts differ from
-// hub_micros (or cannot be parsed). A board day with no post at all is normal and produces no flag.
-func hubBoardPostFlags(ctx context.Context, q ledger.Querier, slug, hubFrom, winFrom, winTo string, f *flagger) error {
-	rows, err := q.QueryContext(ctx, `SELECT report_date, model, page, posted_micros, hub_micros, hub_state
-		FROM v_report_pages
-		WHERE person = ? AND basis = 'hub' AND hub_state IS NOT NULL
-		  AND report_date >= ? AND report_date <= ?
-		ORDER BY report_date, model, page`, slug, winFrom, winTo)
-	if err != nil {
-		return err
-	}
-	type pageRow struct {
-		date, model, page, hubState string
-		posted, hubAmt              sql.NullInt64
-	}
-	var list []pageRow
+// hub_micros (or cannot be parsed). A board day with no post at all is normal and produces no flag. own are the person's
+// rows of v_report_pages.
+func hubBoardPostFlags(ctx context.Context, q ledger.Querier, slug string, own hub.ReportPages, hubFrom, winFrom, winTo string, f *flagger) error {
+	var list hub.ReportPages
 	hasPost := map[[2]string]bool{}
 	hubByDayPage := map[[2]string]int64{}
 	hubDays := map[string]bool{}
-	for rows.Next() {
-		var r pageRow
-		if err := rows.Scan(&r.date, &r.model, &r.page, &r.posted, &r.hubAmt, &r.hubState); err != nil {
-			rows.Close()
-			return err
+	for _, r := range own {
+		if r.Basis != "hub" || r.HubState == "" || r.Date < winFrom || r.Date > winTo {
+			continue
 		}
-		if r.posted.Valid {
-			hasPost[[2]string{r.date, ledger.Slug(r.model)}] = true
+		if r.Posted.Valid {
+			hasPost[[2]string{r.Date, ledger.Slug(r.Model)}] = true
 		}
-		if r.hubAmt.Valid {
-			hubByDayPage[[2]string{r.date, r.page}] = r.hubAmt.Int64
-			hubDays[r.date] = true
+		if r.Hub.Valid {
+			hubByDayPage[[2]string{r.Date, r.Page}] = r.Hub.Int64
+			hubDays[r.Date] = true
 		}
 		list = append(list, r)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
 	}
 
 	var dates []string
@@ -605,16 +601,16 @@ func hubBoardPostFlags(ctx context.Context, q ledger.Querier, slug, hubFrom, win
 		diffs[date] = append(diffs[date], text)
 	}
 	for _, r := range list {
-		switch r.hubState {
+		switch r.HubState {
 		case "hub_changed":
-			addDiff(r.date, fmt.Sprintf("%s: пост %s, хаб %s", r.page, money.Micros(r.posted.Int64).Cents(), money.Micros(r.hubAmt.Int64).Cents()))
+			addDiff(r.Date, fmt.Sprintf("%s: пост %s, хаб %s", r.Page, money.Micros(r.Posted.Int64).Cents(), money.Micros(r.Hub.Int64).Cents()))
 		case "hub_missing":
-			if r.posted.Valid && r.posted.Int64 != 0 {
-				addDiff(r.date, fmt.Sprintf("%s: пост %s, в хабе нет", r.page, money.Micros(r.posted.Int64).Cents()))
+			if r.Posted.Valid && r.Posted.Int64 != 0 {
+				addDiff(r.Date, fmt.Sprintf("%s: пост %s, в хабе нет", r.Page, money.Micros(r.Posted.Int64).Cents()))
 			}
 		case "hub_only":
-			if hasPost[[2]string{r.date, ledger.Slug(r.model)}] && r.hubAmt.Valid && r.hubAmt.Int64 != 0 {
-				addDiff(r.date, fmt.Sprintf("%s: в посте нет, хаб %s", r.page, money.Micros(r.hubAmt.Int64).Cents()))
+			if hasPost[[2]string{r.Date, ledger.Slug(r.Model)}] && r.Hub.Valid && r.Hub.Int64 != 0 {
+				addDiff(r.Date, fmt.Sprintf("%s: в посте нет, хаб %s", r.Page, money.Micros(r.Hub.Int64).Cents()))
 			}
 		}
 	}
@@ -751,8 +747,9 @@ func clipNote(s string) string {
 }
 
 // hubPostDayAddFlags adds informational (non-blocking) flags when a Hub shift report's added sale line («долёт»,
-// added = 1) names a sale from a day paid by post (basis = 'post'), reminding to verify it against the post.
-func hubPostDayAddFlags(ctx context.Context, q ledger.Querier, slug, reportsFrom, hubFrom, winFrom, winTo string, f *flagger) error {
+// added = 1) names a sale from a day paid by post (basis = 'post'), reminding to verify it against the post. own are the
+// person's rows of v_report_pages.
+func hubPostDayAddFlags(ctx context.Context, q ledger.Querier, slug string, own hub.ReportPages, reportsFrom, hubFrom, winFrom, winTo string, f *flagger) error {
 	if hubFrom == "" {
 		return nil
 	}
@@ -787,33 +784,25 @@ func hubPostDayAddFlags(ctx context.Context, q ledger.Querier, slug, reportsFrom
 	}
 
 	postDays := map[string]bool{}
-	rows, err = q.QueryContext(ctx, `SELECT DISTINCT report_date FROM v_report_pages
-		WHERE person = ? AND basis = 'post' AND posted_micros IS NOT NULL AND posted_micros <> 0 AND report_date >= ?`,
-		slug, reportsFrom)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var day string
-		if err := rows.Scan(&day); err != nil {
-			rows.Close()
-			return err
+	for _, p := range own {
+		if p.Basis == "post" && p.Posted.Valid && p.Posted.Int64 != 0 && p.Date >= reportsFrom {
+			postDays[p.Date] = true
 		}
-		postDays[day] = true
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
 	}
 	if len(postDays) == 0 {
 		return nil
 	}
 
+	refs := make([]string, len(adds))
+	for i, a := range adds {
+		refs[i] = a.txRef
+	}
+	sales, err := lookupHubSales(ctx, q, refs)
+	if err != nil {
+		return err
+	}
 	for _, a := range adds {
-		info, err := lookupHubSale(ctx, q, a.txRef)
-		if err != nil {
-			return err
-		}
+		info := sales[a.txRef]
 		if info.day == "" || !postDays[info.day] {
 			continue
 		}
@@ -910,38 +899,48 @@ func personCountedHubLines(ctx context.Context, q ledger.Querier, slug, hubFrom 
 	return lines, days, rows.Err()
 }
 
-// lookupHubSale resolves both references of a sale (hub.SaleRefsOf) and reads its Moscow day, net, and page from
-// hub_sales, falling back to hub_transactions.
-func lookupHubSale(ctx context.Context, q ledger.Querier, ref string) (hubSaleInfo, error) {
-	refs, err := hub.SaleRefsOf(ctx, q, ref)
+// lookupHubSales resolves both references of each sale (hub.SaleRefsOfMany) and reads its Moscow day, net, and page from
+// hub_sales, falling back to hub_transactions, by the reference given; "" is left out.
+func lookupHubSales(ctx context.Context, q ledger.Querier, given []string) (map[string]hubSaleInfo, error) {
+	known, err := hub.SaleRefsOfMany(ctx, q, given)
 	if err != nil {
-		return hubSaleInfo{}, err
+		return nil, err
 	}
-	out := hubSaleInfo{refs: refs}
-	refA, refB := refs.Either()
-	var at, page string
-	var netMills sql.NullInt64
-	err = q.QueryRowContext(ctx, `SELECT occurred_at, net_mills, page_label FROM hub_sales
-		WHERE transaction_ref IN (?, ?) ORDER BY transaction_ref = ? DESC LIMIT 1`, refA, refB, refs.Hub()).
-		Scan(&at, &netMills, &page)
-	if err == nil {
-		out.day, out.netMicros, out.page, out.netKnown = mskDayOf(at), netMills.Int64*1000, page, netMills.Valid
-		return out, nil
+	out := map[string]hubSaleInfo{}
+	var asked [][4]string // the reference given, either of the sale's, Hub's
+	for ref, refs := range known {
+		out[ref] = hubSaleInfo{refs: refs}
+		refA, refB := refs.Either()
+		asked = append(asked, [4]string{ref, refA, refB, refs.Hub()})
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return hubSaleInfo{}, err
+	raw, err := json.Marshal(asked)
+	if err != nil {
+		return nil, err
 	}
-	err = q.QueryRowContext(ctx, `SELECT occurred_at, net_mills, page_label FROM hub_transactions
-		WHERE key = ? OR ref = ? OR key = ? OR ref = ? ORDER BY key = ? DESC, updated_at DESC, page_label LIMIT 1`,
-		refA, refA, refB, refB, refs.Hub()).Scan(&at, &netMills, &page)
-	if err == nil {
-		out.day, out.netMicros, out.page, out.netKnown = mskDayOf(at), netMills.Int64*1000, page, netMills.Valid
-		return out, nil
+	rows, err := q.QueryContext(ctx, `WITH g AS (SELECT value->>0 AS ref, value->>1 AS a, value->>2 AS b, value->>3 AS hub FROM json_each(?)),
+		sales AS (SELECT g.ref, (SELECT s.rowid FROM hub_sales s WHERE s.transaction_ref IN (g.a, g.b)
+			ORDER BY s.transaction_ref = g.hub DESC LIMIT 1) AS sale, g.a, g.b, g.hub FROM g)
+		SELECT sales.ref, s.occurred_at, s.net_mills, s.page_label FROM sales JOIN hub_sales s ON s.rowid = sales.sale
+		UNION ALL
+		SELECT sales.ref, t.occurred_at, t.net_mills, t.page_label FROM sales JOIN hub_transactions t ON t.rowid = (
+			SELECT x.rowid FROM hub_transactions x WHERE x.key = sales.a OR x.ref = sales.a OR x.key = sales.b OR x.ref = sales.b
+			ORDER BY x.key = sales.hub DESC, x.updated_at DESC, x.page_label LIMIT 1)
+		WHERE sales.sale IS NULL`, string(raw))
+	if err != nil {
+		return nil, err
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return hubSaleInfo{}, err
+	defer rows.Close()
+	for rows.Next() {
+		var ref, at, page string
+		var netMills sql.NullInt64
+		if err := rows.Scan(&ref, &at, &netMills, &page); err != nil {
+			return nil, err
+		}
+		info := out[ref]
+		info.day, info.netMicros, info.page, info.netKnown = mskDayOf(at), netMills.Int64*1000, page, netMills.Valid
+		out[ref] = info
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // shareCounted reports whether countedMicros matches the expected percent of netMicros (within half a cent to allow

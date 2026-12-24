@@ -8,6 +8,7 @@ import (
 
 	"github.com/goslingmanagment/ledger/internal/db"
 	"github.com/goslingmanagment/ledger/internal/decisions"
+	"github.com/goslingmanagment/ledger/internal/hub"
 )
 
 // All names, IDs, pages, and amounts below are synthetic.
@@ -499,6 +500,40 @@ func TestPrepareHubBlockedPostDiffAndNotes(t *testing.T) {
 	if len(notes) != 2 || notes[0].Blocker || notes[1].Blocker ||
 		!strings.Contains(notes[0].Text, "передала ночной хвост") || !strings.Contains(notes[1].Text, "сверить с кастомом") {
 		t.Fatalf("expected 2 non-blocking hub_note flags, got %+v", notes)
+	}
+}
+
+// A brief looks its sales up in one batch: each comes out as it does asked alone, whichever reference names it, from
+// hub_sales first and from the mirror of transactions, the newest row, when the facts do not have it.
+func TestLookupHubSalesInOneBatch(t *testing.T) {
+	s, ctx := setupTwoPeopleTabs(t)
+	putHubSale(t, s, "8801", "platform-8801", "page-1", "2026-11-18T14:00:00+03:00", 100_000)
+	putHubSale(t, s, "8802", "platform-8802", "page-1", "2026-11-17T22:30:00Z", 40_000)
+	putHubSale(t, s, "8803", "", "page-2", "2026-11-19T14:00:00+03:00", 7_000)
+	execSQL(t, s, `DELETE FROM hub_sales WHERE transaction_ref = '8802'`)
+	execSQL(t, s, `INSERT INTO hub_transactions(page_label, key, occurred_at, net_mills, ref, fields, hash, event_id, first_seen_at, updated_at)
+		SELECT 'page-2', key, '2026-11-20T10:00:00+03:00', NULL, ref, fields, hash, event_id, first_seen_at, '2026-11-21T00:00:00+03:00'
+		FROM hub_transactions WHERE key = '8802'`)
+
+	given := []string{"8801", "platform-8801", "platform-8802", "8802", "8803", "8804", "", "8801"}
+	got, err := lookupHubSales(ctx, s.RO, given)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range given[:6] {
+		refs, err := hub.SaleRefsOf(ctx, s.RO, ref)
+		if err != nil || got[ref].refs != refs {
+			t.Errorf("%s: %+v, asked alone %+v %v", ref, got[ref].refs, refs, err)
+		}
+	}
+	first := hubSaleInfo{day: "2026-11-18", netMicros: m("100"), netKnown: true, page: "page-1"}
+	newest := hubSaleInfo{day: "2026-11-20", page: "page-2"}
+	for ref, want := range map[string]hubSaleInfo{"8801": first, "platform-8801": first, "8802": newest, "platform-8802": newest,
+		"8803": {day: "2026-11-19", netMicros: m("7"), netKnown: true, page: "page-2"}, "8804": {}, "": {}} {
+		want.refs = got[ref].refs
+		if got[ref] != want {
+			t.Errorf("%s: %+v, want %+v", ref, got[ref], want)
+		}
 	}
 }
 

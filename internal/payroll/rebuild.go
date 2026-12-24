@@ -481,6 +481,12 @@ func payoutRows(ctx context.Context, q ledger.Querier, from string, res *Resolve
 	if err != nil {
 		return nil, nil, err
 	}
+	rows, bad := payoutsOf(docs, from, res)
+	return rows, bad, nil
+}
+
+// payoutsOf is payoutRows over the documents read.
+func payoutsOf(docs []ledger.Document, from string, res *Resolver) ([]payoutRow, []Unresolved) {
 	var rows []payoutRow
 	var bad []Unresolved
 	for _, d := range docs {
@@ -515,7 +521,7 @@ func payoutRows(ctx context.Context, q ledger.Querier, from string, res *Resolve
 		}
 		rows = append(rows, payoutRow{doc: d, person: slug, table: table})
 	}
-	return rows, bad, nil
+	return rows, bad
 }
 
 func clearingEntry(r payoutRow) ledger.Entry {

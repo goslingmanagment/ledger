@@ -74,6 +74,16 @@ func DocumentsAsOf(ctx context.Context, q Querier, cut string) ([]Document, erro
 			SELECT max(x.version) FROM documents x WHERE x.num = d.num AND x.recorded_at <= ?) ORDER BY d.num`
 		args = []any{cut}
 	}
+	return readDocuments(ctx, q, query, args...)
+}
+
+// PaidDocuments are the rows DocumentsAsOf has now that are paid, of a type and category, dated from a day on.
+func PaidDocuments(ctx context.Context, q Querier, typ, category, from string) ([]Document, error) {
+	return readDocuments(ctx, q, `SELECT `+docColumns+` FROM v_documents
+		WHERE status = 'paid' AND type = ? AND category = ? AND date >= ? ORDER BY num`, typ, category, from)
+}
+
+func readDocuments(ctx context.Context, q Querier, query string, args ...any) ([]Document, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err

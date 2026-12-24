@@ -44,9 +44,12 @@ func (t Terms) Fix() int64 {
 }
 
 // LoadTerms reads the terms of every tab that has a person and a good reading.
-func LoadTerms(ctx context.Context, q ledger.Querier) ([]Terms, error) {
+func LoadTerms(ctx context.Context, q ledger.Querier) ([]Terms, error) { return loadTerms(ctx, q, "") }
+
+// loadTerms is LoadTerms for the tabs of one person ("" — of everybody).
+func loadTerms(ctx context.Context, q ledger.Querier, person string) ([]Terms, error) {
 	rows, err := q.QueryContext(ctx, `SELECT t.model, t.name, t.person, t.rate, e.payload FROM payroll_tabs t
-		JOIN events e ON e.id = t.ok_event_id WHERE t.person IS NOT NULL ORDER BY t.model, t.name`)
+		JOIN events e ON e.id = t.ok_event_id WHERE t.person IS NOT NULL AND (? = '' OR t.person = ?) ORDER BY t.model, t.name`, person, person)
 	if err != nil {
 		return nil, err
 	}
