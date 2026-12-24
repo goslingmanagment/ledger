@@ -114,6 +114,21 @@ func TestCardAnchors(t *testing.T) {
 	if r := CardAnchors(ctx, e); !r.OK {
 		t.Fatalf("a purchase waiting for a decision explains it: %+v", r)
 	}
+	fee := money.MustParse("3.00")
+	if _, err := ledger.Post(ctx, s.RW, ledger.Entry{EffectiveAt: "2026-11-04T10:01:00+03:00", Kind: "test", Author: "test",
+		Lines: []ledger.Line{{Account: "card:1111", Amount: -fee}, {Account: "opening", Amount: fee}}}, now); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, s, `INSERT INTO proposals(key, kind, summary, content, created_at, author) VALUES ('card:2', 'purchase', 'покупка', ?, 'x', 't')`,
+		`{"card":"1111","amount":"4.00","at":"2026-11-04T07:02:00Z"}`)
+	if r := CardAnchors(ctx, e); !r.OK {
+		t.Fatalf("a later posted fee and open purchase do not belong to the old balance: %+v", r)
+	}
+	exec(t, s, `INSERT INTO observations(kind, subject, value, observed_at, source) VALUES ('card_anchor', 'card:1111', ?, '2026-11-04T10:02:00+03:00', 't')`,
+		int64(money.MustParse("80.00")))
+	if r := CardAnchors(ctx, e); r.OK || r.Severity != "urgent" || !strings.Contains(r.Summary, "Δ +7.00") {
+		t.Fatalf("a fresh balance must include both debits through its timestamp: %+v", r)
+	}
 }
 
 func TestUnlinked(t *testing.T) {
@@ -161,6 +176,61 @@ func cover() *month.Cover {
 	q := &month.Request{Page: "alfa-1", Key: "q1", T: at("2026-10-19T12:00:00+03:00"), Amount: 1000, Avail: 1000, Transfer: t}
 	return &month.Cover{Cfg: cfg, AsOf: now, Reqs: []*month.Request{q}, Transfers: map[string][]*month.Transfer{"Alfa": {t}},
 		Src: src{incomes: map[string][]float64{"2026-10-20": {650}}}}
+}
+
+func TestDepositsSplitCredit(t *testing.T) {
+	s, ctx := openDB(t)
+	cv := cover()
+	cv.Src = month.DBSource{Q: s.RO, Ctx: ctx}
+	tr := cv.Transfers["Alfa"][0]
+	event, _, err := ledger.AddEvent(ctx, s.RW, ledger.Event{Source: "bybit", SourceID: "internal_deposit:test", Kind: "internal_deposit",
+		OccurredAt: tr.Date + "T12:00:00+03:00", Payload: map[string]string{
+			"direction": "income", "status": "2", "coin": "USDT", "amount": "725",
+		}}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := func(num int, amount string) ledger.Document {
+		t.Helper()
+		d, _, err := ledger.PutDocument(ctx, s.RW, ledger.Document{Num: num, Date: tr.Date, Type: "income", Amount: amount, Currency: "USDT",
+			Method: "Bybit", Status: "paid", Author: "test", Origin: "test"}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := money.MustParse(amount)
+		if _, err := ledger.Post(ctx, s.RW, ledger.Entry{EffectiveAt: tr.Date, Kind: "document", DocumentID: d.ID, Author: "test",
+			Lines: []ledger.Line{{Account: "bybit", Amount: v}, {Account: "opening", Amount: -v}}}, now); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	link := func(num int, how string) {
+		t.Helper()
+		exec(t, s, `INSERT INTO event_links(event_id, document_num, how, decision, created_at) VALUES (?, ?, ?, 'recorded', 'x')`, event, num, how)
+	}
+	doc(tr.N, "650")
+	other := doc(11, "75")
+	link(tr.N, "mark")
+	link(tr.N, "note_key")
+	if Deposits(cv).OK {
+		t.Fatal("an unrelated income on the same day explained a missing credit")
+	}
+	link(other.Num, "mark")
+	if r := Deposits(cv); !r.OK {
+		t.Fatalf("one receipt covers both rows once: %+v", r)
+	}
+	tr.N = 12
+	if Deposits(cv).OK {
+		t.Fatal("a different transfer reused the linked credit")
+	}
+	tr.N = 10
+	other.Status = "cancelled"
+	if _, _, err := ledger.PutDocument(ctx, s.RW, other, now); err != nil {
+		t.Fatal(err)
+	}
+	if Deposits(cv).OK {
+		t.Fatal("a stale version of the second document explained the split")
+	}
 }
 
 func TestCoverageChecks(t *testing.T) {

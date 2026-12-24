@@ -86,6 +86,26 @@ type Cover struct {
 	Refunds []hub.Refund
 }
 
+// BybitCredited checks the net transfer against the day's receipts. A split receipt can
+// explain only its own linked transfer, never another transfer of the same amount.
+func (cv *Cover) BybitCredited(t *Transfer) (found, readable bool) {
+	hits, ok := cv.Src.BybitIncomes(t.Date)
+	if !ok {
+		return false, false
+	}
+	credited := t.Amount - t.Held - t.Fee
+	for _, amount := range hits {
+		if math.Abs(amount-credited) <= .01 {
+			return true, true
+		}
+	}
+	if s, ok := cv.Src.(interface{ splitCredit(*Transfer) (bool, error) }); ok && t.Held == 0 && t.Fee == 0 {
+		matched, err := s.splitCredit(t)
+		return matched, err == nil
+	}
+	return false, true
+}
+
 func sum(xs []float64) float64 { return money.PySum(xs) }
 
 func iso(t time.Time) string { return ts.Format(t) }

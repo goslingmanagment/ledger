@@ -241,38 +241,31 @@ func CardAnchors(ctx context.Context, e Env) Result {
 		if frozen[a.subject] {
 			continue
 		}
+		// A fee or purchase can arrive without a fresh balance. Match both sides at the bot's last observation.
+		at, err := ts.Parse(a.at)
+		if err != nil {
+			return fail(name, "urgent", err.Error(), nil)
+		}
+		micros, err := ledger.BalanceAt(ctx, e.Q, a.subject, at)
+		if err != nil {
+			return fail(name, "urgent", err.Error(), nil)
+		}
+		pending, err := pendingBy(ctx, e.Q, a.subject, at)
+		if err != nil {
+			return fail(name, "urgent", err.Error(), nil)
+		}
+		b := micros.Float()
+		d := a.value - (b - pending)
 		if a.subject == "cincin_wallet" {
-			// The bot prints the wallet only when asked, so the anchor may be old: the books at its moment, and the
-			// load fees by then not decided yet. Money on its way through the wallet can show here: a warning.
-			at, err := ts.Parse(a.at)
-			if err != nil {
-				return fail(name, "urgent", err.Error(), nil)
-			}
-			micros, err := ledger.BalanceAt(ctx, e.Q, a.subject, at)
-			if err != nil {
-				return fail(name, "urgent", err.Error(), nil)
-			}
-			fees, err := loadFeesBy(ctx, e.Q, at)
-			if err != nil {
-				return fail(name, "urgent", err.Error(), nil)
-			}
-			b := micros.Float()
-			if d := a.value - (b - fees); math.Abs(d) > 1 {
-				wallet = append(wallet, fmt.Sprintf("кошелёк: по книгам на момент анкора %.2f (комиссии ждут решения %.2f), бот %.2f на %s, Δ %+.2f", b, fees, a.value, a.at, d))
+			// Money in transit through the wallet is a warning.
+			if math.Abs(d) > 1 {
+				wallet = append(wallet, fmt.Sprintf("кошелёк: по книгам на момент анкора %.2f (комиссии ждут решения %.2f), бот %.2f на %s, Δ %+.2f", b, pending, a.value, a.at, d))
 			}
 			continue
 		}
 		seen++
-		b, err := book(ctx, e.Q, a.subject)
-		if err != nil {
-			return fail(name, "urgent", err.Error(), nil)
-		}
-		pending := 0.0
-		card := strings.TrimPrefix(a.subject, "card:")
-		_ = e.Q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CAST(json_extract(content, '$.amount') AS REAL)), 0) FROM proposals
-			WHERE status = 'open' AND json_extract(content, '$.card') = ?`, card).Scan(&pending)
-		if d := a.value - (b - pending); math.Abs(d) > 1 {
-			bad = append(bad, fmt.Sprintf("%s: по книгам %.2f (ждёт решения %.2f), бот %.2f на %s, Δ %+.2f", a.subject, b, pending, a.value, a.at, d))
+		if math.Abs(d) > 1 {
+			bad = append(bad, fmt.Sprintf("%s: по книгам на момент анкора %.2f (ждёт решения %.2f), бот %.2f на %s, Δ %+.2f", a.subject, b, pending, a.value, a.at, d))
 		}
 	}
 	if len(bad) > 0 {
@@ -287,7 +280,6 @@ func CardAnchors(ctx context.Context, e Env) Result {
 	return pass(name, fmt.Sprintf("%d карт и кошелёк сходятся с ботом ±$1", seen))
 }
 
-// loadFeesBy sums the fees of card loads made by t that wait for the owner: the wallet paid them, the books not yet.
 // coverDays is how far ahead an account must already hold the money of its coming charges.
 const coverDays = 3
 
@@ -342,24 +334,32 @@ func CardCover(ctx context.Context, e Env) Result {
 	return fail(name, "warn", sum, nil)
 }
 
-func loadFeesBy(ctx context.Context, q ledger.Querier, t time.Time) (float64, error) {
-	rows, err := q.QueryContext(ctx, `SELECT COALESCE(CAST(json_extract(content, '$.fee') AS REAL), 0), COALESCE(json_extract(content, '$.at'), '')
-		FROM proposals WHERE status = 'open' AND json_extract(content, '$.loaded_card') IS NOT NULL`)
+// pendingBy counts open purchases (wallet: load fees) already paid at t, including legacy undated proposals.
+func pendingBy(ctx context.Context, q ledger.Querier, subject string, t time.Time) (float64, error) {
+	query := `SELECT COALESCE(CAST(json_extract(content, '$.amount') AS REAL), 0), COALESCE(json_extract(content, '$.at'), '')
+		FROM proposals WHERE status = 'open' AND json_extract(content, '$.card') = ?`
+	args := []any{strings.TrimPrefix(subject, "card:")}
+	if subject == "cincin_wallet" {
+		query = `SELECT COALESCE(CAST(json_extract(content, '$.fee') AS REAL), 0), COALESCE(json_extract(content, '$.at'), '')
+			FROM proposals WHERE status = 'open' AND json_extract(content, '$.loaded_card') IS NOT NULL`
+		args = nil
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
 	sum := 0.0
 	for rows.Next() {
-		var fee float64
+		var amount float64
 		var at string
-		if err := rows.Scan(&fee, &at); err != nil {
+		if err := rows.Scan(&amount, &at); err != nil {
 			return 0, err
 		}
-		if loaded, err := ts.Parse(at); err == nil && loaded.After(t) {
+		if paid, err := ts.Parse(at); err == nil && paid.After(t) {
 			continue
 		}
-		sum += fee
+		sum += amount
 	}
 	return sum, rows.Err()
 }
@@ -565,18 +565,13 @@ func Deposits(cv *month.Cover) Result {
 			if calc := float64(dep * mult); math.Abs(calc-t.Amount) > 10 {
 				fails = append(fails, fmt.Sprintf("#%d депозиты → %.2f, записано %.2f", t.N, calc, t.Amount))
 			}
-			hits, ok := cv.Src.BybitIncomes(t.Date)
+			found, ok := cv.BybitCredited(t)
 			if !ok {
 				fails = append(fails, "движения Bybit не читаются")
 				continue
 			}
-			credited := t.Amount - t.Held - t.Fee
-			found := false
-			for _, a := range hits {
-				found = found || math.Abs(a-credited) <= .01
-			}
 			if !found {
-				fails = append(fails, fmt.Sprintf("#%d: зачисления %.2f на Bybit за %s нет", t.N, credited, t.Date))
+				fails = append(fails, fmt.Sprintf("#%d: зачисления %.2f на Bybit за %s нет", t.N, t.Amount-t.Held-t.Fee, t.Date))
 			}
 		}
 	}
