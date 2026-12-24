@@ -270,7 +270,9 @@ func TestTheEndOfTheCallOrOfTheServerEndsTheWait(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
+	// A connection opened and never used is given its five seconds by net/http itself. A call that held the server would
+	// end the shutdown at its fifteenth second, with an error.
+	case <-time.After(20 * time.Second):
 		t.Fatal("the server waited for the call")
 	}
 }
