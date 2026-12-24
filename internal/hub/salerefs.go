@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -18,9 +19,9 @@ import (
 // ties to its sale carry whichever the writer had, and keep it: a stored reference is never rewritten.
 //
 // The mirror of Hub's transactions is the one place that holds both, so whatever asks «is this the same sale» asks
-// here: SaleRefsOf for a reference of either kind, PlatformRefs for many of Hub's ids, SameSaleSQL inside a query. The
-// mirror is read hourly and only for the pages it proves, so it may not have a sale yet: then the other reference is
-// not known, and the caller decides what it does without it.
+// here: SaleRefsOf for a reference of either kind and SaleRefsOfMany for a batch, PlatformRefs for many of Hub's ids,
+// SameSaleSQL and SaleNamesSQL inside a query. The mirror is read hourly and only for the pages it proves, so it may
+// not have a sale yet: then the other reference is not known, and the caller decides what it does without it.
 
 // SaleRefs are the two references of one sale.
 type SaleRefs struct {
@@ -76,6 +77,31 @@ func SaleRefsOf(ctx context.Context, q ledger.Querier, ref string) (SaleRefs, er
 	return out, nil
 }
 
+// SaleRefsOfMany is SaleRefsOf for a batch, by the reference given; "" is left out.
+func SaleRefsOfMany(ctx context.Context, q ledger.Querier, refs []string) (map[string]SaleRefs, error) {
+	raw, err := json.Marshal(refs)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.QueryContext(ctx, `SELECT g.value, COALESCE(t.key, ''), COALESCE(t.ref, '') FROM json_each(?) g
+		LEFT JOIN hub_transactions t ON t.rowid = (SELECT x.rowid FROM hub_transactions x WHERE x.key = g.value OR x.ref = g.value
+			ORDER BY x.key = g.value DESC, x.updated_at DESC, x.page_label LIMIT 1)
+		WHERE g.value <> ''`, string(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]SaleRefs{}
+	for rows.Next() {
+		var r SaleRefs
+		if err := rows.Scan(&r.Given, &r.HubID, &r.PlatformRef); err != nil {
+			return nil, err
+		}
+		out[r.Given] = r
+	}
+	return out, rows.Err()
+}
+
 // PlatformRefs are the platforms' references of the sales Hub's ids name, as far as the mirror has them, in order and
 // without repeats.
 func PlatformRefs(ctx context.Context, q ledger.Querier, hubIDs []string) ([]string, error) {
@@ -110,4 +136,13 @@ func SameSaleSQL(a, b string) string {
 	return "(" + a + " = " + b +
 		" OR " + a + " IN (SELECT sr.ref FROM hub_transactions sr WHERE sr.key = " + b + ")" +
 		" OR " + a + " IN (SELECT sr.key FROM hub_transactions sr WHERE sr.ref = " + b + "))"
+}
+
+// SaleNamesSQL is SameSaleSQL for a few sales against many stored references: the rows of the table sales, each once for
+// every reference that names its sale (column ref; column key holds the reference known), so the many are joined by
+// ref = ref. NULL in ref is no sale.
+func SaleNamesSQL(sales string) string {
+	return "SELECT s.*, s.key AS ref FROM " + sales + " s" +
+		" UNION SELECT s.*, sr.ref FROM " + sales + " s CROSS JOIN hub_transactions sr ON sr.key = s.key" +
+		" UNION SELECT s.*, sr.key FROM " + sales + " s CROSS JOIN hub_transactions sr ON sr.ref = s.key"
 }

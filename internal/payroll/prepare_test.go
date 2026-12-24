@@ -2,9 +2,11 @@ package payroll
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/goslingmanagment/ledger/internal/client"
 	"github.com/goslingmanagment/ledger/internal/config"
 	"github.com/goslingmanagment/ledger/internal/db"
+	"github.com/goslingmanagment/ledger/internal/ledger"
 	"github.com/goslingmanagment/ledger/internal/money"
 	"github.com/goslingmanagment/ledger/internal/server"
 	"github.com/goslingmanagment/ledger/internal/ts"
@@ -19,8 +22,60 @@ import (
 
 func m(s string) int64 { return int64(money.MustParse(s)) }
 
+// onePersonAsEverybody: what a brief reads for one person alone is that person's part of what the checks and the rebuild
+// read for everybody.
+func onePersonAsEverybody(t *testing.T, s *db.Store, slug string) {
+	t.Helper()
+	ctx := context.Background()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	same := func(what string, one, all any) {
+		t.Helper()
+		if fmt.Sprintf("%+v", one) != fmt.Sprintf("%+v", all) {
+			t.Fatalf("%s of %s: %+v\namong everybody's: %+v", what, slug, one, all)
+		}
+	}
+	after, _, err := AfterFrom(ctx, s.RO)
+	must(err)
+	one, err := unpaidMirror(ctx, s.RO, after, slug)
+	must(err)
+	all, err := unpaidMirror(ctx, s.RO, after, "")
+	must(err)
+	if one[slug] == nil || all[slug] == nil {
+		same("mirror", one[slug] == nil, all[slug] == nil)
+	} else {
+		same("mirror", *one[slug], *all[slug])
+	}
+
+	mine, err := loadTerms(ctx, s.RO, slug)
+	must(err)
+	terms, err := LoadTerms(ctx, s.RO)
+	must(err)
+	terms = slices.DeleteFunc(terms, func(x Terms) bool { return x.Person != slug })
+	same("terms", len(mine), len(terms))
+	for i := range mine {
+		same("terms", []any{mine[i].Model, mine[i].Name, mine[i].ShiftFix, mine[i].Rate != nil}, []any{terms[i].Model, terms[i].Name, terms[i].ShiftFix, terms[i].Rate != nil})
+	}
+
+	from, err := AccrualFrom(ctx, s.RO)
+	must(err)
+	res, err := NewResolver(ctx, s.RO)
+	must(err)
+	docs, err := ledger.PaidDocuments(ctx, s.RO, "expense", salaryRow, from)
+	must(err)
+	_, bad := payoutsOf(docs, from, res)
+	_, wantBad, err := payoutRows(ctx, s.RO, from, res)
+	must(err)
+	same("unresolved rows", bad, wantBad)
+}
+
 func prepare(t *testing.T, s *db.Store, slug, at string) PayoutBrief {
 	t.Helper()
+	onePersonAsEverybody(t, s, slug)
 	b, err := PreparePayout(context.Background(), s.RO, slug, t0(at))
 	if err != nil {
 		t.Fatal(err)

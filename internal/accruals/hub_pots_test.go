@@ -94,8 +94,32 @@ func deliverPot(t *testing.T, s *db.Store, seq int, change, day, person string, 
 	}
 }
 
+// samePotLines: a payout asks about the person's distributions by another query than the accruals and the health check
+// ask about everybody's; the lines both name must be the same. Everybody's list has the held lines too.
+func samePotLines(t *testing.T, s *db.Store, person string, now time.Time) {
+	t.Helper()
+	lines := func(who string) []string {
+		list, err := hub.PotProblems(context.Background(), s.RO, who, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, p := range list {
+			if strings.HasPrefix(p, person+": продажа ") || strings.HasPrefix(p, "общак ") && strings.Contains(p, ", "+person+" за ") &&
+				!strings.HasSuffix(p, "раздачу придержал Workboard") {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	if one, all := lines(person), lines(""); !slices.Equal(one, all) {
+		t.Fatalf("pots of %s: %q\namong everybody's: %q", person, one, all)
+	}
+}
+
 func potFlag(t *testing.T, s *db.Store, person, part string, now time.Time) bool {
 	t.Helper()
+	samePotLines(t, s, person, now)
 	b, err := payroll.PreparePayout(context.Background(), s.RO, person, now)
 	if err != nil {
 		t.Fatal(err)

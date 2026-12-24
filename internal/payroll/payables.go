@@ -210,7 +210,7 @@ func Check(ctx context.Context, q ledger.Querier) (CheckReport, error) {
 		if termsFrom != "" {
 			registryFrom = max(after, termsFrom)
 		}
-		if mir, err = unpaidMirror(ctx, q, after); err != nil {
+		if mir, err = unpaidMirror(ctx, q, after, ""); err != nil {
 			return rep, err
 		}
 		plan, err := planAfter(ctx, q, ts.Now())

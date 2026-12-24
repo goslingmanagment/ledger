@@ -384,14 +384,18 @@ func PreparePayout(ctx context.Context, db *sql.DB, slug string, now time.Time) 
 	if err := unenteredFlags(ctx, tx, slug, oldest, f); err != nil {
 		return b, err
 	}
-	if err := hubFlags(ctx, tx, &b, card, now, f); err != nil {
+	pages, err := hub.ReadReportPages(ctx, tx)
+	if err != nil {
+		return b, err
+	}
+	if err := hubFlags(ctx, tx, &b, card, pages, now, f); err != nil {
 		return b, err
 	}
 	periodTo := ""
 	if b.Period != nil {
 		periodTo = b.Period.To
 	}
-	potBlockers, potNotes, err := hub.PotPayoutProblems(ctx, tx, slug, periodTo, now)
+	potBlockers, potNotes, err := hub.PotPayoutProblems(ctx, tx, slug, periodTo, pages, now)
 	if err != nil {
 		return b, err
 	}
@@ -433,7 +437,7 @@ func toPayFlags(ctx context.Context, q ledger.Querier, b *PayoutBrief, f *flagge
 	}
 	var differ []MirrorDay
 	if after != "" {
-		m, err := unpaidMirror(ctx, q, after)
+		m, err := unpaidMirror(ctx, q, after, b.Slug)
 		if err != nil {
 			return err
 		}
@@ -523,7 +527,7 @@ func prepareTabs(ctx context.Context, q ledger.Querier, slug string) (map[string
 		return nil, err
 	}
 	rows.Close()
-	terms, err := LoadTerms(ctx, q)
+	terms, err := loadTerms(ctx, q, slug)
 	if err != nil {
 		return nil, err
 	}
@@ -607,7 +611,7 @@ func prepareCells(ctx context.Context, q ledger.Querier, slug, from string, unpa
 func bookedReportCells(ctx context.Context, q ledger.Querier, person, from, to string, out map[string]prepCells) error {
 	rows, err := q.QueryContext(ctx, `SELECT b.tab,b.day,b.hub_pots,b.net_micros,b.rate,b.fix_micros,b.pages
         FROM v_booked_report_days b JOIN settings s ON s.key='pot_shares_hub_from' AND s.value<>'' AND b.day>=s.value
-        WHERE b.person=? AND b.day BETWEEN ? AND ?`, person, from, to)
+        WHERE b.entry_id IN (SELECT entry_id FROM lines WHERE account='payable:'||?) AND b.person=? AND b.day BETWEEN ? AND ?`, person, person, from, to)
 	if err != nil {
 		return err
 	}
@@ -817,10 +821,10 @@ func clawbackPrepareLines(items []prepClawback) []*PrepareLine {
 // prepareMemos reads the manual postings on the person's debt (kind other in payable_days) with their memos.
 func prepareMemos(ctx context.Context, q ledger.Querier, slug string) ([]*memo, error) {
 	rows, err := q.QueryContext(ctx, `SELECT substr(e.effective_at, 1, 10), -l.amount, e.memo
-		FROM entries e JOIN lines l ON l.entry_id = e.id
+		FROM lines l CROSS JOIN entries e ON e.id = l.entry_id
 		WHERE l.account = ? AND l.amount < 0 AND e.kind NOT IN (?, ?, ?, ?) AND e.reverses_id IS NULL
 		  AND NOT EXISTS (SELECT 1 FROM entries r WHERE r.reverses_id = e.id)
-		ORDER BY e.id`, "payable:"+slug, KindAccrual, KindOpening, KindClawback, KindClawbackRestore)
+		ORDER BY e.id, l.id`, "payable:"+slug, KindAccrual, KindOpening, KindClawback, KindClawbackRestore)
 	if err != nil {
 		return nil, err
 	}
@@ -1403,10 +1407,11 @@ func unenteredFlags(ctx context.Context, q ledger.Querier, slug, from string, f 
 // unresolvedFlags: salary rows of the journal no person was found for. One in this person's name may be a
 // payout to them the debt does not know of yet.
 func unresolvedFlags(ctx context.Context, q ledger.Querier, from string, res *Resolver, card Person, f *flagger) error {
-	_, bad, err := payoutRows(ctx, q, from, res)
+	docs, err := ledger.PaidDocuments(ctx, q, "expense", salaryRow, from)
 	if err != nil {
 		return err
 	}
+	_, bad := payoutsOf(docs, from, res)
 	names := map[string]bool{strings.ToLower(card.Name): true, strings.ToLower(parenthetical.ReplaceAllString(card.Name, "")): true}
 	for _, a := range card.Aliases {
 		names[strings.ToLower(a)] = true

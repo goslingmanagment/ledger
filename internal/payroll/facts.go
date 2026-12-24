@@ -523,9 +523,9 @@ const paidUnder = money.Micros(10_000)
 // paidDaysFrom are the days from the switch on that the payouts have paid in full, by person: the payable_days rows of
 // the date owe less than a cent together. The tab marks such a week «да», so it is out of «К выплате» as the day is out
 // of the debt, and what the mirror differs on it no longer counts.
-func paidDaysFrom(ctx context.Context, q ledger.Querier, from string) (map[string]map[string]bool, error) {
-	rows, err := q.QueryContext(ctx, `SELECT person, date FROM payable_days WHERE kind = 'day' AND date >= ?
-		GROUP BY person, date HAVING SUM(unpaid) < ?`, from, int64(paidUnder))
+func paidDaysFrom(ctx context.Context, q ledger.Querier, from, person string) (map[string]map[string]bool, error) {
+	rows, err := q.QueryContext(ctx, `SELECT person, date FROM payable_days WHERE kind = 'day' AND date >= ? AND (? = '' OR person = ?)
+		GROUP BY person, date HAVING SUM(unpaid) < ?`, from, person, person, int64(paidUnder))
 	if err != nil {
 		return nil, err
 	}
@@ -544,14 +544,15 @@ func paidDaysFrom(ctx context.Context, q ledger.Querier, from string) (map[strin
 	return out, rows.Err()
 }
 
-// unpaidMirror is every person's days from the switch on that the payouts have not paid in full, books and sheet: what
-// the sheet still governs beside the debt. The check of the debts and the payout brief both compare with «К выплате» so.
-func unpaidMirror(ctx context.Context, q ledger.Querier, after string) (map[string]*mirrorSums, error) {
-	m, err := mirror(ctx, q, after)
+// unpaidMirror is the days from the switch on that the payouts have not paid in full, books and sheet, of a person
+// ("" — everybody): what the sheet still governs beside the debt. The check of the debts and the payout brief both
+// compare with «К выплате» so.
+func unpaidMirror(ctx context.Context, q ledger.Querier, after, person string) (map[string]*mirrorSums, error) {
+	m, err := mirror(ctx, q, after, person)
 	if err != nil {
 		return nil, err
 	}
-	paid, err := paidDaysFrom(ctx, q, after)
+	paid, err := paidDaysFrom(ctx, q, after, person)
 	if err != nil {
 		return nil, err
 	}
@@ -561,8 +562,8 @@ func unpaidMirror(ctx context.Context, q ledger.Querier, after string) (map[stri
 	return m, nil
 }
 
-// mirror reads every person's days from the switch on, books and sheet.
-func mirror(ctx context.Context, q ledger.Querier, from string) (map[string]*mirrorSums, error) {
+// mirror reads the days of a person ("" — of everybody) from the switch on, books and sheet.
+func mirror(ctx context.Context, q ledger.Querier, from, person string) (map[string]*mirrorSums, error) {
 	out := map[string]*mirrorSums{}
 	get := func(slug string) *mirrorSums {
 		if out[slug] == nil {
@@ -570,11 +571,15 @@ func mirror(ctx context.Context, q ledger.Querier, from string) (map[string]*mir
 		}
 		return out[slug]
 	}
+	whose, account := `l.account LIKE ?`, "payable:%"
+	if person != "" {
+		whose, account = `l.account = ?`, "payable:"+person
+	}
 	rows, err := q.QueryContext(ctx, `SELECT substr(l.account, 9), substr(e.effective_at, 1, 10), -SUM(l.amount)
 		FROM entries e JOIN lines l ON l.entry_id = e.id
-		WHERE e.kind = ? AND l.account LIKE 'payable:%' AND substr(e.effective_at, 1, 10) >= ?
+		WHERE e.kind = ? AND `+whose+` AND substr(e.effective_at, 1, 10) >= ?
 		  AND NOT EXISTS (SELECT 1 FROM entries r WHERE r.reverses_id = e.id)
-		GROUP BY 1, 2`, KindAccrual, from)
+		GROUP BY 1, 2`, KindAccrual, account, from)
 	if err != nil {
 		return nil, err
 	}
@@ -591,7 +596,8 @@ func mirror(ctx context.Context, q ledger.Querier, from string) (map[string]*mir
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows, err = q.QueryContext(ctx, `SELECT person, date, amount FROM payroll_days WHERE person IS NOT NULL AND date >= ? AND amount <> 0`, from)
+	rows, err = q.QueryContext(ctx, `SELECT person, date, amount FROM payroll_days WHERE person IS NOT NULL AND (? = '' OR person = ?)
+		AND date >= ? AND amount <> 0`, person, person, from)
 	if err != nil {
 		return nil, err
 	}

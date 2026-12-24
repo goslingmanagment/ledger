@@ -560,6 +560,14 @@ func HubBasisDays(ctx context.Context, q ledger.Querier, from string) (func(pers
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	return hubBasis(ctx, q, hubFrom, days)
+}
+
+// hubBasis is the rule of HubBasisDays over the days "<person>\x00<date>" with v_report_pages.basis hub.
+func hubBasis(ctx context.Context, q ledger.Querier, hubFrom string, days map[string]bool) (func(person, day string) bool, error) {
+	if hubFrom == "" {
+		return func(string, string) bool { return false }, nil
+	}
 	spans, err := BoardSpans(ctx, q)
 	if err != nil {
 		return nil, err
