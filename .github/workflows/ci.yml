@@ -22,8 +22,8 @@ jobs:
     runs-on: ${{ vars.CI_POOL == 'pc' && github.run_attempt == '1' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","ci-pc"]') || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: gofmt
@@ -41,7 +41,7 @@ jobs:
     env:
       PLATFORM: ${{ (vars.CI_POOL == 'pc' && github.run_attempt == '1') && 'linux/arm64' || 'linux/amd64' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Build the image labelled with the commit
         run: |
           docker build --platform "$PLATFORM" --build-arg BUILD="$GITHUB_SHA" -f deploy/Dockerfile -t "ledger:$GITHUB_SHA" .
