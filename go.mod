@@ -4,8 +4,8 @@ go 1.27.0
 
 require (
 	gopkg.in/yaml.v3 v3.0.1
-	modernc.org/libc v1.79.0
-	modernc.org/sqlite v1.61.1
+	modernc.org/libc v1.80.1
+	modernc.org/sqlite v1.64.0
 )
 
 require (
