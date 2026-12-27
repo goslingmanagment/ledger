@@ -36,7 +36,8 @@ services:
       driver: json-file
       options: { max-size: '10m', max-file: '3' }
   litestream:
-    image: litestream/litestream:0.5.12
+    # Версия старше не читает файлов новой: откат на неё — только с новой репликой (rollback.sh --restore-backup).
+    image: litestream/litestream:0.5.21
     user: '1000:1000'
     command: ['replicate', '-config', '/etc/litestream.yml']
     environment:
