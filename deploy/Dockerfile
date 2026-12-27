@@ -11,7 +11,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
     -ldflags "-s -w -X github.com/goslingmanagment/ledger/internal/version.Build=${BUILD}" \
     -o /out/ledger ./cmd/ledger
 
-FROM alpine:3.22
+FROM alpine:3.25
 RUN apk add --no-cache tini ca-certificates tzdata \
     && addgroup -g 1000 ledger && adduser -D -u 1000 -G ledger ledger \
     && mkdir -p /data && chown ledger:ledger /data
