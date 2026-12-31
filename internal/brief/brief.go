@@ -215,7 +215,19 @@ func candidates(ctx context.Context, q ledger.Querier) ([]Proposal, error) {
 	return out, rows.Err()
 }
 
-// Make returns the open unsent brief, or creates one from the open proposals; nil when there is
+// A forced replacement can leave an older draft open. Retry it only if a remaining item
+// has not been shown in a newer delivery. An earlier delivery never cancels today's retry.
+// Keep the old numbers and sent_at intact so an explicit lookup still shows the original.
+const hasUnshownItem = `EXISTS (
+	SELECT 1 FROM brief_items i JOIN proposals p ON p.id = i.proposal_id
+	WHERE i.brief_id = b.id AND p.status IN ('open', 'auto') AND NOT EXISTS (
+		SELECT 1 FROM brief_items j JOIN briefs newer ON newer.id = j.brief_id
+		WHERE j.proposal_id = i.proposal_id AND j.proposal_version = i.proposal_version
+			AND newer.id > b.id AND newer.sent_at IS NOT NULL
+	)
+)`
+
+// Make returns a retryable draft, or creates one from the open proposals; nil when there is
 // nothing to ask. Once created, the numbers of a brief never change: new proposals wait for the next.
 func Make(ctx context.Context, q ledger.Querier, opt Options, now time.Time) (*Brief, error) {
 	if _, err := bybit.SupersedeLinked(ctx, q, "brief", now); err != nil {
@@ -226,7 +238,8 @@ func Make(ctx context.Context, q ledger.Querier, opt Options, now time.Time) (*B
 	}
 	if !opt.New {
 		var id int64
-		err := q.QueryRowContext(ctx, `SELECT id FROM briefs WHERE status = 'open' AND sent_at IS NULL ORDER BY id DESC LIMIT 1`).Scan(&id)
+		err := q.QueryRowContext(ctx, `SELECT b.id FROM briefs b WHERE b.status = 'open' AND b.sent_at IS NULL
+			AND `+hasUnshownItem+` ORDER BY b.id DESC LIMIT 1`).Scan(&id)
 		if err == nil {
 			return Get(ctx, q, id)
 		}
@@ -439,7 +452,8 @@ func MarkSent(ctx context.Context, q ledger.Querier, id int64, now time.Time) (s
 
 // Pending lists the open briefs that still have something to decide.
 func Pending(ctx context.Context, q ledger.Querier) ([]*Brief, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id FROM briefs WHERE status = 'open' ORDER BY id`)
+	rows, err := q.QueryContext(ctx, `SELECT b.id FROM briefs b WHERE b.status = 'open'
+		AND (b.sent_at IS NOT NULL OR `+hasUnshownItem+`) ORDER BY b.id`)
 	if err != nil {
 		return nil, err
 	}

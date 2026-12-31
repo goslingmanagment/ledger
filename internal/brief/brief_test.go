@@ -218,6 +218,36 @@ func TestNumbersAreFrozenAcrossNewProposals(t *testing.T) {
 	}
 }
 
+func TestDeliveredReplacementDoesNotResurrectDrafts(t *testing.T) {
+	s, ctx := open(t, "live")
+	addRule(t, s, "TaddrA", "expense", "А", "Подрядчик")
+	movement(t, s, ctx, "withdrawal", "1", "expense", "TaddrA", "100", "", "2026-09-05T10:00:00+03:00")
+	auto := makeBrief(t, s, ctx, Options{}, day)
+	movement(t, s, ctx, "withdrawal", "2", "expense", "TaddrU", "11", "1", "2026-09-06T10:00:00+03:00")
+	draft := makeBrief(t, s, ctx, Options{New: true}, day)
+	delivered := makeBrief(t, s, ctx, Options{New: true}, day)
+	if _, err := MarkSent(ctx, s.RW, delivered.ID, day); err != nil {
+		t.Fatal(err)
+	}
+	next := makeBrief(t, s, ctx, Options{}, day.AddDate(0, 0, 1))
+	if next == nil || next.ID <= delivered.ID || nums(next) != "1=withdrawal:2" || next.Items[0].AskedCount != 2 {
+		t.Fatalf("want a new brief with just the open question: %+v", next)
+	}
+	if retry := makeBrief(t, s, ctx, Options{}, day.AddDate(0, 0, 1)); retry.ID != next.ID {
+		t.Fatalf("a previous delivery must not supersede a newer unsent draft: %+v", retry)
+	}
+	for _, old := range []*Brief{auto, draft} {
+		got, err := Get(ctx, s.RO, old.ID)
+		if err != nil || got.SentAt != "" || nums(got) != nums(old) {
+			t.Fatalf("draft changed: %+v, %v", got, err)
+		}
+	}
+	pending, err := Pending(ctx, s.RO)
+	if err != nil || len(pending) != 2 || pending[0].ID != delivered.ID || pending[1].ID != next.ID {
+		t.Fatalf("pending: %+v, %v", pending, err)
+	}
+}
+
 func TestBlocksInOrderAndHangingInTheTail(t *testing.T) {
 	s, ctx := open(t, "shadow")
 	addRule(t, s, "TaddrA", "expense", "Подрядчик А", "Подрядчик")
