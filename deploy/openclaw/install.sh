@@ -76,7 +76,7 @@ install_job() {  # declarationKey, имя, cron, таймаут, файл про
 
 install_job ledger-nightly:v1 "ledger: ночной бриф (00:30)" "30 0 * * *" 900 nightly.prompt.md "" \
   "Бриф из открытых предложений ledger. Ответы владельца применяет основная сессия через ledger decide. Джоб как код: deploy/openclaw в репозитории ledger."
-install_job ledger-health:v1 "ledger: health (11:00)" "0 11 * * *" 300 health.prompt.md health.trigger.js \
+install_job ledger-health:v1 "ledger: health (11:00)" "0 11 * * *" 600 health.prompt.md health.trigger.js \
   "Сбои проверок ledger строкой владельцу; всё зелёное — молчит. Джоб как код: deploy/openclaw в репозитории ledger."
 install_job ledger-urgent:v1 "ledger: срочное (каждые 15 минут)" "*/15 * * * *" 300 urgent.prompt.md urgent.trigger.js \
   "Срочные сбои ledger приходят сразу; без новых сбоев модель не запускается. Джоб как код: deploy/openclaw в репозитории ledger."
